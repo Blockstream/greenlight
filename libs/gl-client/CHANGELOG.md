@@ -31,13 +31,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Enforce on-chain fee limits of 100,000 sat per new commitment or signed local HTLC input, and 50,000 sat per mutual close by default. Previously accepted force-close commitments remain signable after limits are lowered.
 - The signer enforces the `policy-commitment-retry-same`, `policy-revoke-new-commitment-signed` and `policy-other` policies again. They were downgraded to warnings while a commitment state desync was investigated.
 - Updated `rcgen` to 0.13, `ring` to 0.17 and `thiserror` to 2. Device certificates and CSRs keep their format.
+- State signature checks default to Hard. Soft requires persistent device storage and is limited to one successful state snapshot migration before switching to Hard. Rejected requests leave migration available; marker-write failures close the allowance. Requesting Soft after migration starts in Hard with a warning.
 
 ### Fixed
 
 - Fix missing invoice approvals for invoice-backed `sendpay` and direct-invoice `xpay`, including amountless invoices.
 - Allow retrying an amountless invoice with a different amount once the previous attempt has no outstanding HTLCs.
 - Fix node hangs caused by signer errors during invoice and keysend preapproval.
+<<<<<<< HEAD
 - The signer no longer rejects justice sweeps built by CLN at quiet-fee feerates below 253 sat/kw with "feerate below minimum". CLN builds all sweeps and applies its own feerate floors, so the signer's minimum is now a 75 sat/kw sanity check.
+=======
+- Rejected signer requests no longer retain incoming state or changes made during processing. Authorization and VLS handling use a scratch state that is committed only after success.
+>>>>>>> 36118669 (signer: Make state migration one-time and transactional)
 
 ## [0.7.0] - 2026-10-12
 
