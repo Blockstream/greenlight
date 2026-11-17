@@ -838,10 +838,11 @@ impl Signer {
             trace!("Received request {}", hex_req);
 
             let mut reports = Vec::new();
-            let response = match self.process_request_with_reports(&req, &mut reports).await {
+            let result = self.process_request_with_reports(&req, &mut reports).await;
+            let (response, rejected) = match result {
                 Ok(response) => {
                     trace!("Sending response {}", hex::encode(&response.raw));
-                    response
+                    (response, None)
                 }
                 Err(e) => {
                     reports.push(format!("Error in run_once loop: {e:?}"));
@@ -849,9 +850,9 @@ impl Signer {
                         "Rejected request {} with error: {}. State: {:?}",
                         hex_req, e, req.signer_state,
                     );
-                    match e {
+                    let response = match &e {
                         Error::PreapprovalDeclined { reply, .. } => HsmResponse {
-                            raw: reply,
+                            raw: reply.clone(),
                             request_id: req.request_id,
                             ..Default::default()
                         },
@@ -860,9 +861,13 @@ impl Signer {
                             error: format!("{e:?}"),
                             ..Default::default()
                         },
-                    }
+                    };
+                    (response, Some(e))
                 }
             };
+            // The node advances its delta baseline on send. Request a full
+            // snapshot on reconnect when we discarded incoming state.
+            let resync = rejected.filter(|_| !req.signer_state.is_empty());
 
             let sent = client.respond_hsm_request(response).await;
             // A slow scheduler must not delay the HSM reply or hold the signer lock.
@@ -886,6 +891,9 @@ impl Signer {
                 });
             }
             sent.map_err(Error::NodeDisconnect)?;
+            if let Some(e) = resync {
+                return Err(e);
+            }
         }
     }
 
@@ -1498,6 +1506,7 @@ impl Signer {
                 .await
             {
                 warn!("Error running against node: {e}");
+                sleep(Duration::from_secs(1)).await;
             }
         }
     }
