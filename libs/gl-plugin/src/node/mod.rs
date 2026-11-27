@@ -967,8 +967,10 @@ impl PluginNodeServer {
             .context("grpc interface exited with error")
     }
 
-    /// Reconnect all peers with whom we have a channel or previously
-    /// connected explicitly to.
+    /// Reconnect the peers listed in the `greenlight/peerlist`
+    /// datastore, plus the connected peers. Nothing writes that list
+    /// any more, so it only holds entries left over from earlier
+    /// versions.
     pub async fn reconnect_peers(&self) -> Result<(), Error> {
         if SIGNER_COUNT.load(Ordering::SeqCst) < 1 {
             use anyhow::anyhow;

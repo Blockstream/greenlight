@@ -285,30 +285,6 @@ def test_custommsg(clients, node_factory, bitcoind, executor):
     )
 
 
-def test_node_reconnect(clients, scheduler, node_factory, bitcoind):
-    """Connect from GL to a peer, then restart and we should reconnect."""
-    c = clients.new()
-    c.register(configure=True)
-    s = c.signer().run_in_thread()
-    gl1 = c.node()
-
-    l1 = node_factory.get_node()
-    gl1.connect_peer(l1.info["id"], f"127.0.0.1:{l1.daemon.port}")
-
-    time.sleep(1)
-    node = scheduler.nodes[0]
-    node.process.stop()
-    node.process = None
-
-    gl1 = c.node()
-
-    rpc = scheduler.nodes[0].rpc()
-    wait_for(lambda: rpc.listpeers()["peers"] != [])
-    peer = rpc.listpeers()["peers"][0]
-    assert peer["connected"]
-    assert peer["id"] == l1.info["id"]
-
-
 # nepet: do we want to keep this to prevent a regression?
 @pytest.mark.skip(reason="Does currently use an unasserted version v24.05")
 def test_vls_crash_repro(
