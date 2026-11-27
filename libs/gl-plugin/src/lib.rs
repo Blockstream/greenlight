@@ -134,26 +134,10 @@ async fn on_custommsg(plugin: Plugin, v: serde_json::Value) -> Result<serde_json
 }
 
 /// Notification handler that receives notifications on successful
-/// peer connections, then stores them for reconnects and signer backups.
+/// peer connections, and forwards them for signer backups.
 async fn on_peer_connected(plugin: Plugin, v: serde_json::Value) -> Result<serde_json::Value> {
     debug!("Got a successful peer connection: {:?}", v);
     let call = serde_json::from_value::<messages::PeerConnectedCall>(v.clone()).unwrap();
-    let mut rpc = cln_rpc::ClnRpc::new(plugin.configuration().rpc_file).await?;
-    let req = cln_rpc::model::requests::DatastoreRequest {
-        key: vec![
-            "greenlight".to_string(),
-            "peerlist".to_string(),
-            call.peer.id.clone(),
-        ],
-        string: Some(serde_json::to_string(&call.peer).unwrap()),
-        hex: None,
-        mode: Some(cln_rpc::model::requests::DatastoreMode::CREATE_OR_REPLACE),
-        generation: None,
-    };
-
-    // We ignore the response and continue anyways.
-    let res = rpc.call_typed(&req).await;
-    debug!("Got datastore response: {:?}", res);
 
     let direction = match call.peer.direction {
         messages::Direction::In => "in",
