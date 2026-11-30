@@ -502,16 +502,18 @@ impl Scheduler {
     /// Create a new scheduler client
     ///
     /// # Arguments
-    /// * `network` - Network name ("bitcoin" or "regtest")
+    /// * `network` - Network name ("bitcoin", "regtest", "signet" or "testnet")
     #[napi(constructor)]
     pub fn new(network: String) -> Result<Self> {
         // Constructor stays sync — it's just parsing a string and initialising a struct
         let gl_network = match network.to_lowercase().as_str() {
             "bitcoin" => GlNetwork::BITCOIN,
             "regtest" => GlNetwork::REGTEST,
+            "signet" => GlNetwork::SIGNET,
+            "testnet" => GlNetwork::TESTNET,
             _ => {
                 return Err(Error::from_reason(format!(
-                    "Invalid network: {}. Must be 'bitcoin' or 'regtest'",
+                    "Invalid network: {}. Must be 'bitcoin', 'regtest', 'signet' or 'testnet'",
                     network
                 )))
             }

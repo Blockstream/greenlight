@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+### Added
+
+- `Network::SIGNET` and `Network::TESTNET`, also accepted by `gl-sdk-cli` and the Node.js bindings.
+
 ## [0.5.1] - 2026-11-18
 
 ### Changed
