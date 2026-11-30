@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Added
 
+- `GL_NODE_NETWORK` accepts `signet` and `testnet4`, so nodes can run on those networks.
 - Signer presence on the `Stage`: a `watch` of `Presence::Answering` or `Presence::Silent` that can go back to `Silent`. A signer is answering after its first reply following an attach, and silent once its stream exits or a request stays unanswered for 10 s. `Stage::check_answering` gates dials: a reply within 10 s answers at once, otherwise it sends a `GetHeartbeat` probe and waits up to 5 s. `Stage::await_answering` waits for a signer within a deadline.
 
 ### Changed
