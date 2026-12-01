@@ -2,11 +2,12 @@ from dataclasses import dataclass
 from gltesting import fixtures
 from inspect import isgeneratorfunction
 from pathlib import Path
+from gltesting.external_bitcoind import ExternalBitcoinD
 from pyln.testing.utils import BitcoinD
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.pretty import pprint
-from typing import Any, List
+from typing import Any, List, Union
 import click
 import gltesting
 import json
@@ -31,7 +32,7 @@ logger = logging.getLogger("gltestserver")
 @dataclass
 class TestServer:
     directory: Path
-    bitcoind: BitcoinD
+    bitcoind: Union[BitcoinD, ExternalBitcoinD]
     scheduler: gltesting.scheduler.Scheduler
     finalizers: List[Any]
     clients: gltesting.clients.Clients
@@ -49,10 +50,15 @@ class TestServer:
     def metadata(self):
         """Construct a dict of config values for this TestServer."""
         cert_path = Path(os.environ.get('GL_CERT_PATH'))
+        btc = self.bitcoind
+        btc_user = getattr(btc, "rpc_user", "rpcuser")
+        btc_pass = getattr(btc, "rpc_password", "rpcpass")
+        btc_host = getattr(btc, "rpc_host", "localhost")
         return {
+            "network": getattr(btc, "network", "regtest"),
             "scheduler_grpc_uri": self.scheduler.grpc_addr,
             "grpc_web_proxy_uri": f"http://localhost:{self.grpc_web_proxy.web_port}",
-            "bitcoind_rpc_uri": f"http://rpcuser:rpcpass@localhost:{self.bitcoind.rpcport}",
+            "bitcoind_rpc_uri": f"http://{btc_user}:{btc_pass}@{btc_host}:{btc.rpcport}",
             "cert_path": str(cert_path),
             "ca_crt_path": str(cert_path / "ca.crt"),
             "nobody_crt_path": str(cert_path / "users" / "nobody.crt"),
