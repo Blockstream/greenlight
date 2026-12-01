@@ -70,6 +70,7 @@ mod splice_policy;
 const VERSION: &str = "v26.06";
 const GITHASH: &str = env!("GIT_HASH");
 const RUNE_VERSION: &str = "gl0";
+const RUNE_AUTHCODE_LEN: usize = 32;
 // This is the same derivation key that is used by core lightning itself.
 const RUNE_DERIVATION_SECRET: &str = "gl-commando";
 const STATE_DERIVATION_SECRET: &str = "greenlight/state-signing/v1";
@@ -634,6 +635,7 @@ impl Signer {
     /// Verifies that the public key of the request and the signers rune version
     /// match the corresponding restrictions of the rune.
     fn verify_rune(&self, request: crate::pb::PendingRequest) -> Result<(), anyhow::Error> {
+        validate_rune_bytes(&request.rune)?;
         let rune64 = general_purpose::URL_SAFE.encode(request.rune);
         let rune = Rune::from_base64(&rune64)?;
 
@@ -1592,8 +1594,14 @@ impl Signer {
         rune: Option<&str>,
         restrictions: Vec<Vec<&str>>,
     ) -> Result<String, anyhow::Error> {
+        anyhow::ensure!(
+            restrictions.iter().flatten().all(|alt| alt.is_ascii()),
+            "rune restrictions must be ASCII"
+        );
+
         if let Some(rune) = rune {
             // We got a rune, add restrictions to it!
+            validate_rune_bytes(&general_purpose::URL_SAFE.decode(rune)?)?;
             let mut rune: Rune = Rune::from_base64(rune)?;
             restrictions.into_iter().for_each(|alts| {
                 let joined = alts.join("|");
@@ -1632,6 +1640,15 @@ impl Signer {
             Ok(rune.to_base64())
         }
     }
+}
+
+fn validate_rune_bytes(rune: &[u8]) -> Result<()> {
+    let restrictions = rune
+        .get(RUNE_AUTHCODE_LEN..)
+        .ok_or_else(|| anyhow!("rune is missing its 32-byte authcode"))?;
+    // runeauth uses byte offsets derived from character counts when parsing restrictions.
+    anyhow::ensure!(restrictions.is_ascii(), "rune restrictions must be ASCII");
+    Ok(())
 }
 
 fn record_invoice(
@@ -1749,17 +1766,27 @@ fn ensure_amount_can_change(node: &Node, payment_hash: &PaymentHash) -> Result<(
 /// refers to there being a user-signed command that matches the
 /// effects we are being asked to sign off.
 fn decode_request(r: crate::pb::PendingRequest) -> Result<model::Request, anyhow::Error> {
-    // Strip the compressions flag (1 byte) and the length prefix (4
-    // bytes big endian) and we're left with just the payload. See
-    // https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests
-    // for technical details.
-    //
-    // Notice that we assume that the compression flag is off.
-    assert_eq!(r.request[0], 0u8);
-    let payload = &r.request[5..];
+    let payload = grpc_payload(&r.request)?;
 
     crate::signer::model::cln::decode_request(&r.uri, payload)
         .or_else(|_| crate::signer::model::greenlight::decode_request(&r.uri, payload))
+}
+
+/// Returns the payload of a single uncompressed [gRPC message frame].
+///
+/// [gRPC message frame]: https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests
+fn grpc_payload(frame: &[u8]) -> Result<&[u8]> {
+    let [compression, len1, len2, len3, len4, payload @ ..] = frame else {
+        return Err(anyhow!("incomplete gRPC frame header"));
+    };
+    anyhow::ensure!(*compression == 0, "unsupported gRPC compression flag");
+
+    let payload_len = u32::from_be_bytes([*len1, *len2, *len3, *len4]) as usize;
+    anyhow::ensure!(
+        payload.len() == payload_len,
+        "gRPC frame length does not match payload"
+    );
+    Ok(payload)
 }
 
 /// A `(request, response)`-tuple passed to the scheduler to allow
@@ -2340,6 +2367,50 @@ mod tests {
             .unwrap();
         let stream = Rune::from_base64(&new_rune).unwrap().to_string();
         assert!(stream.contains("0-gl0&pubkey=000000&method^get"))
+    }
+
+    #[test]
+    fn test_rune_bytes_validate_restrictions_after_the_binary_authcode() {
+        let signer = mk_signer(StateSignatureMode::Hard);
+        let authcode = [0xff; RUNE_AUTHCODE_LEN];
+        assert!(validate_rune_bytes(&authcode[..RUNE_AUTHCODE_LEN - 1]).is_err());
+        assert!(validate_rune_bytes(&authcode).is_ok());
+
+        let mut rune = authcode.to_vec();
+        rune.extend_from_slice("method=café&pubkey=000000".as_bytes());
+        let encoded = general_purpose::URL_SAFE.encode(&rune);
+        let err = signer
+            .verify_rune(pb::PendingRequest {
+                rune,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "rune restrictions must be ASCII");
+        assert!(signer.create_rune(Some(&encoded), vec![]).is_err());
+    }
+
+    #[test]
+    fn test_create_rune_rejects_non_ascii_restrictions() {
+        let signer = mk_signer(StateSignatureMode::Hard);
+        let pubkey = vec!["pubkey=000000"];
+        let alternatives = vec!["method=café", "method^get"];
+        assert!(signer
+            .create_rune(None, vec![pubkey.clone(), alternatives.clone()])
+            .is_err());
+
+        let rune = signer.create_rune(None, vec![pubkey]).unwrap();
+        assert!(signer.create_rune(Some(&rune), vec![alternatives]).is_err());
+    }
+
+    #[test]
+    fn test_grpc_payload_validates_frame_header_and_length() {
+        assert!(grpc_payload(&[]).is_err());
+        assert!(grpc_payload(&[0; 4]).is_err());
+        assert!(grpc_payload(&[1, 0, 0, 0, 0]).is_err());
+        assert!(grpc_payload(&[0, 0, 0, 0, 2, 1]).is_err());
+        assert!(grpc_payload(&[0, 0, 0, 0, 0, 1]).is_err());
+        assert_eq!(grpc_payload(&[0; 5]).unwrap(), &[] as &[u8]);
+        assert_eq!(grpc_payload(&[0, 0, 0, 0, 2, 1, 2]).unwrap(), &[1, 2]);
     }
 
     #[test]
