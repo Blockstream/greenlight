@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+### Added
+
+- `ExternalBitcoinD` and `BITCOIND_EXTERNAL=1`: run the test harness against an already running bitcoind on regtest, signet, testnet or testnet4. GL nodes follow pyln's `TEST_NETWORK` instead of always using regtest.
+
 ## [0.4.0] - 2026-10-12
 
 ### Added

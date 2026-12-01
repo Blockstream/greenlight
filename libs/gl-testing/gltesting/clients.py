@@ -8,9 +8,11 @@ from typing import Optional
 import logging
 import glclient
 import os
+from pyln.testing.utils import TEST_NETWORK
 
-# We only run on regtest!
-NETWORK = "regtest"
+# Follows pyln-testing's `TEST_NETWORK` (default `regtest`) so GL nodes
+# and the plain CLN nodes from `node_factory` share the same chain.
+NETWORK = TEST_NETWORK
 
 
 class Client:
