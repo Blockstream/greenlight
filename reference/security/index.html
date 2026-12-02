@@ -199,8 +199,8 @@
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
                 <path d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/>
               </svg>
-              <a href="https://github.com/Blockstream/greenlight/commit/6a24668a84e8289d1ee3598bfd4b3abbc0cea2e6" target="_blank" title="Go to Commit">
-                6a24668
+              <a href="https://github.com/Blockstream/greenlight/commit/1db64a362f0b5abb09ed80d9988d6bdb1896cd20" target="_blank" title="Go to Commit">
+                1db64a3
               </a>
             </div>
             <div class="git-info-item" title="Last Updated">
@@ -1166,6 +1166,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Client ⇄ Signer Authentication">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#request-context-signatures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Request-context signatures
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1565,6 +1582,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Client ⇄ Signer Authentication">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#request-context-signatures" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Request-context signatures
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1699,6 +1733,34 @@ signer, so it can verify the validity and authenticity of the
 operations. An attacker that gains access to the node is unable to 
 provide either these signatures and will therefore fail to convince
 the signer of its injected commands.</p>
+<h3 id="request-context-signatures">Request-context signatures</h3>
+<p>The client signs the following bytes with ECDSA-P256/SHA256:</p>
+<div class="highlight"><pre><span></span><code>"greenlight/request-context/v1\0"
+|| u64be(len(uri)) || uri
+|| u64be(len(frame)) || frame
+|| u64be(timestamp_ms)
+</code></pre></div>
+<p>The <code>uri</code> is the gRPC path, such as <code>/cln.Node/Pay</code>. The <code>frame</code> is the
+gRPC frame, including its 5-byte header. Covering the URI prevents the
+node from presenting a signed request as a different RPC with a compatible
+protobuf encoding. The timestamp is authenticated, but its freshness is
+not checked.</p>
+<p>The signer ignores any context that does not verify, including those signed
+by older clients. An ignored context authorizes nothing: an enforcing signer
+refuses operations that depend on it, and a <code>permissive</code> signer behaves as if
+it were absent. Upgrade clients and signers together.</p>
+<p>A <code>Configure</code> context cached before this format was introduced is ignored in
+the same way. If a signer already applied it, the close address stays
+allowlisted because the allowlist is part of the signer state. An ignored
+context cannot restore an address that was never applied or is missing from
+that state.</p>
+<p>Upgrade clients before allowing the first <code>Configure</code> call on a node with an
+updated signer. The plugin stores this request using a create-only datastore
+write, so a first call from an old client can cache an unverifiable context
+that a later <code>Configure</code> call cannot replace. Recovery requires removing the
+cached <code>glconf/request</code> entry and configuring again with an updated client.
+This is a configuration migration limitation, not a reason to accept a legacy
+signature as authorization.</p>
 <h2 id="signer-fee-budgets">Signer Fee Budgets</h2>
 <p>VLS enforces routing-fee allowances across channels and HTLC parts. Independent
 handler checks cap actual on-chain fees and remain active in permissive mode.
