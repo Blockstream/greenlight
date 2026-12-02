@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+## [0.5.1] - 2026-11-18
+
+### Changed
+
+- Updated `gl-client` to 0.8.0, which brings VLS 1.0.0-rc.1, the signer's per-payment and on-chain fee budgets, and `lightning-invoice` 0.34.
+- `Node.send` and `Node.lnurl_pay` set CLN's `maxfee` to the larger of 1,000 sat and 0.5% of the payment principal, matching the signer's default routing policy for fixed and amountless invoices.
+- iOS (Kotlin and Swift): a Rust panic in the SDK reaches the app as an exception instead of aborting it, as it already does on Android. The Android and iOS libraries unwind on panic, unlike the workspace's release profile.
+
+### Security
+
+- JVM (Kotlin): the native library bundled in the `glsdk-jvm` artifact is loaded by its absolute path. JNA looked the library up by name first, so a library with the same name in the working directory (macOS, Windows), on `PATH` (Windows) or in `LD_LIBRARY_PATH` was loaded instead and received every call into the SDK, the mnemonic included.
+
+### Fixed
+
+- JVM (Kotlin): the `glsdk-jvm` artifact bundles the native library for macOS, Linux (glibc 2.17 or later) and Windows (no Visual C++ Redistributable needed), each on x86_64 and arm64. It shipped without one, so loading the SDK failed with `UnsatisfiedLinkError`.
+- Android: the native libraries are built in release mode. They were unoptimized debug builds with debug assertions, and the `arm64-v8a` `libglsdk.so` shrinks from 29.9 MB to 11.0 MB.
+
 ## [0.5.0] - 2026-10-12
 
 ### Added
@@ -76,6 +93,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Updated gl-client dependency to support CLN v25.12 signer.
 
+[0.5.1]: https://github.com/Blockstream/greenlight/compare/gl-sdk-v0.5.0...gl-sdk-v0.5.1
 [0.5.0]: https://github.com/Blockstream/greenlight/compare/gl-sdk-v0.4.0...gl-sdk-v0.5.0
 [0.4.0]: https://github.com/Blockstream/greenlight/compare/gl-sdk-v0.1.1...gl-sdk-v0.4.0
 [0.1.1]: https://github.com/Blockstream/greenlight/releases/tag/gl-sdk-v0.1.1

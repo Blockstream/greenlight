@@ -44,10 +44,9 @@ def test_node_network_gl_fund(node_factory, clients, bitcoind):
     bitcoind.generate_block(1, wait_for_mempool=1)
 
 
-def test_peerlist_datastore_add(node_factory: NodeFactory, clients: Clients):
-    """Check that connected peers are written to the datastore. We can
-    connect from the gl node to the peer node and the peer should be
-    written to the datastore.
+def test_peerlist_datastore_not_written(node_factory: NodeFactory, clients: Clients):
+    """Connected peers are not recorded in the `greenlight/peerlist`
+    datastore any more, and disconnecting still works without it.
     """
     l1: LightningNode = node_factory.get_node()
     c: Client = clients.new()
@@ -57,72 +56,19 @@ def test_peerlist_datastore_add(node_factory: NodeFactory, clients: Clients):
     # We need the signer for the handshake
     s = c.signer().run_in_thread()
 
-    # Connect from the gl node to a peer node.
+    # Connect from the gl node to a peer node, and wait for the plugin
+    # to handle the `connect` notification, where it used to write the
+    # peer to the datastore. The log line is printed on entry, so give
+    # the handler a moment to finish.
     gl1.connect_peer(l1.info['id'], f'127.0.0.1:{l1.daemon.port}')
-    # Check that the peer id and address is written to the database
-    res = gl1.list_datastore(key=["greenlight", "peerlist"])
-    assert l1.info['id'] in res.datastore[0].key
+    c.schedsvc.nodes[0].process.wait_for_log(r"Got a successful peer connection")
+    time.sleep(1)
 
-
-def test_peerlist_datastore_remove(node_factory: NodeFactory, clients: Clients):
-    """Check that peers are removed from the peerlist datastore on the
-    call of disconnect.
-    """
-    l1: LightningNode = node_factory.get_node()
-    c: Client = clients.new()
-    c.register()
-    gl1 = c.node()
-
-    # We need the signer for the handshake
-    s = c.signer().run_in_thread()
-    
-    # Connect from the gl node to a peer node.
-    gl1.connect_peer(l1.info['id'], f'127.0.0.1:{l1.daemon.port}')
-    # Check that the peerlist has expected len.
-    res = gl1.list_datastore(key=["greenlight", "peerlist"])
-    assert len(res.datastore) == 1
-
-    # Disconnect
-    gl1.disconnect_peer(l1.info['id'])
-
-    # Check that the peer entry is removed
     res = gl1.list_datastore(key=["greenlight", "peerlist"])
     assert len(res.datastore) == 0
 
-
-def test_reconnect_peers_on_startup(node_factory: NodeFactory, clients: Clients, scheduler: Scheduler):
-    """Check that the node reconnects to the peers from the datastore
-    peerlist.
-    """
-    l1: LightningNode = node_factory.get_node()
-    c: Client = clients.new()
-    c.register()
-    gl1 = c.node()
-
-    # We need the signer for the handshake
-    s = c.signer().run_in_thread()
-
-    # Connect from the gl node to a peer node.
-    gl1.connect_peer(l1.info['id'], f'127.0.0.1:{l1.daemon.port}')
-    # Check that the peerlist has expected len.
-    res = gl1.list_datastore(key=["greenlight", "peerlist"])
-    assert len(res.datastore) == 1
-
-    # Stop node to disconnect from peer.
-    c.schedsvc.nodes[0].process.stop()
-    c.schedsvc.nodes[0].process = None
-
-    # Reschedule node and check that we reconnected to the peer
-    gl1 = c.node()
-
-    def check(gl1):
-        """Little helper to wait for and verify
-        """
-        res = gl1.list_peers()
-        print(res)
-        return len(res.peers) == 1 and res.peers[0].connected
-
-    wait_for(lambda: check(gl1))
+    gl1.disconnect_peer(l1.info['id'])
+    wait_for(lambda: not any(p.connected for p in gl1.list_peers().peers))
 
 def test_configure_close_to_addr(node_factory, clients, bitcoind):
     l1 = node_factory.get_node()
@@ -145,3 +91,49 @@ def test_configure_close_to_addr(node_factory, clients, bitcoind):
     wait_for(lambda: gl1.list_peer_channels().channels[0].state ==  2)
     
     assert gl1.list_peer_channels().channels[0].close_to_addr == close_to_addr
+
+
+def test_node_forward(node_factory, clients, bitcoind):
+    """Forward a payment from sender -> Greenlight -> recipient."""
+    sender, recipient = node_factory.get_nodes(2)
+    c = clients.new()
+    c.register(configure=True)
+    gl1 = c.node()
+    s = c.signer().run_in_thread()
+    for peer in [sender, recipient]:
+        gl1.connect_peer(peer.info['id'], f'127.0.0.1:{peer.daemon.port}')
+
+    sender.fundwallet(2_000_000)
+    sender.rpc.fundchannel(c.node_id.hex(), 1_000_000)
+
+    gl1_address = gl1.new_address().bech32
+    bitcoind.rpc.sendtoaddress(gl1_address, 1)
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    wait_for(lambda: len(gl1.list_funds().outputs) > 0)
+    gl1.fund_channel(
+        bytes.fromhex(recipient.info['id']),
+        clnpb.AmountOrAll(amount=clnpb.Amount(msat=1_000_000_000)),
+    )
+    bitcoind.generate_block(6, wait_for_mempool=1)
+    wait_for(lambda: len(gl1.list_peer_channels().channels) == 2
+             and all(ch.state == 2 for ch in gl1.list_peer_channels().channels))
+    for peer in [sender, recipient]:
+        wait_for(lambda: peer.rpc.listpeerchannels()['channels'][0]['state']
+                 == 'CHANNELD_NORMAL')
+
+    incoming = sender.rpc.listpeerchannels()['channels'][0]['short_channel_id']
+    # Use Greenlight's alias for its private outgoing channel.
+    outgoing = recipient.rpc.listpeerchannels()['channels'][0]['alias']['remote']
+    inv = recipient.rpc.invoice(100_000_000, 'forward', 'desc')
+    route = [
+        {'id': c.node_id.hex(), 'channel': incoming,
+         'amount_msat': 100_010_000, 'delay': 80},
+        {'id': recipient.info['id'], 'channel': outgoing,
+         'amount_msat': 100_000_000, 'delay': 18},
+    ]
+    sender.rpc.sendpay(route, inv['payment_hash'], bolt11=inv['bolt11'],
+                       payment_secret=inv['payment_secret'])
+    assert sender.rpc.waitsendpay(inv['payment_hash'], timeout=30)['status'] == 'complete'
+    assert recipient.rpc.listinvoices('forward')['invoices'][0]['status'] == 'paid'
+    wait_for(lambda: all(not ch.htlcs for ch in gl1.list_peer_channels().channels))
+    s.shutdown()

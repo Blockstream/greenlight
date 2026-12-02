@@ -36,6 +36,15 @@ static LIMITER: OnceCell<RateLimiter<NotKeyed, InMemoryState, MonotonicClock>> =
 static RPC_CLIENT: OnceCell<Arc<Mutex<cln_rpc::ClnRpc>>> = OnceCell::const_new();
 static RPC_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Bound on a single reconnect `connect` call. An unreachable address
+/// otherwise blocks until the TCP connect times out (minutes).
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many peers to reconnect at the same time.
+const RECONNECT_CONCURRENCY: usize = 8;
+/// Bound on the LSPS2 invoice negotiation with the LSP (`lsps2.buy`
+/// round trip plus invoice creation).
+const LSP_INVOICE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[allow(unused)]
 const OPT_SUPPORTS_LSPS: usize = 729;
 
@@ -217,9 +226,15 @@ impl Node for PluginNodeServer {
         req: Request<pb::LspInvoiceRequest>,
     ) -> Result<Response<pb::LspInvoiceResponse>, Status> {
         let req: pb::LspInvoiceRequest = req.into_inner();
-        let rpc_arc = get_rpc(&self.rpc_path).await;
 
-        let mut rpc = rpc_arc.lock().await;
+        // Own connection rather than the shared one: the LSPS2
+        // negotiation waits on a remote LSP, and must neither block nor
+        // be blocked by other calls. It also lets us time it out safely,
+        // as `cln_rpc` doesn't match responses to requests, so an
+        // abandoned call would desync a shared connection.
+        let mut rpc = cln_rpc::ClnRpc::new(&self.rpc_path)
+            .await
+            .map_err(|e| Status::unavailable(format!("Could not connect to lightningd: {e}")))?;
 
         // Check if we have sufficient incoming capacity to skip JIT channel negotiation.
         // We require capacity + 5% buffer to account for fees and routing.
@@ -328,17 +343,25 @@ impl Node for PluginNodeServer {
         let invoice_label = req.label.clone();
 
         // Use the new RPC method name for versions > v25.05gl1
+        let timed_out = || {
+            Status::deadline_exceeded(format!(
+                "LSP {} did not complete the JIT channel negotiation within {:?}",
+                lsp_id, LSP_INVOICE_TIMEOUT
+            ))
+        };
         let mut res = if *version > *"v25.05gl1" {
             let mut invreq: crate::requests::LspInvoiceRequestV2 = req.into();
             invreq.lsp_id = lsp_id.to_owned();
-            rpc.call_typed(&invreq)
+            tokio::time::timeout(LSP_INVOICE_TIMEOUT, rpc.call_typed(&invreq))
                 .await
+                .map_err(|_| timed_out())?
                 .map_err(|e| Status::new(Code::Internal, e.to_string()))?
         } else {
             let mut invreq: crate::requests::LspInvoiceRequest = req.into();
             invreq.lsp_id = lsp_id.to_owned();
-            rpc.call_typed(&invreq)
+            tokio::time::timeout(LSP_INVOICE_TIMEOUT, rpc.call_typed(&invreq))
                 .await
+                .map_err(|_| timed_out())?
                 .map_err(|e| Status::new(Code::Internal, e.to_string()))?
         };
 
@@ -509,7 +532,17 @@ impl Node for PluginNodeServer {
             }
 
             loop {
-                let mut req = match stream.next().await {
+                // Also watch for the signer going away, so the stage
+                // marks it silent at once rather than on the next
+                // request we fail to send it.
+                let next = tokio::select! {
+                    next = stream.next() => next,
+                    _ = tx.closed() => {
+                        info!("Signer hsm_id={} closed its request stream", hsm_id);
+                        break;
+                    }
+                };
+                let mut req = match next {
                     Err(e) => {
                         error!(
                             "Could not get next request from stage: {:?} for hsm_id={}",
@@ -602,6 +635,8 @@ impl Node for PluginNodeServer {
         request: Request<pb::HsmResponse>,
     ) -> Result<Response<pb::Empty>, Status> {
         let req = request.into_inner();
+        // Any reply, even an error, shows the signer is answering.
+        self.stage.note_reply();
 
         if req.error != "" {
             log::error!("Signer reports an error: {}", req.error);
@@ -932,8 +967,10 @@ impl PluginNodeServer {
             .context("grpc interface exited with error")
     }
 
-    /// Reconnect all peers with whom we have a channel or previously
-    /// connected explicitly to.
+    /// Reconnect the peers listed in the `greenlight/peerlist`
+    /// datastore, plus the connected peers. Nothing writes that list
+    /// any more, so it only holds entries left over from earlier
+    /// versions.
     pub async fn reconnect_peers(&self) -> Result<(), Error> {
         if SIGNER_COUNT.load(Ordering::SeqCst) < 1 {
             use anyhow::anyhow;
@@ -950,19 +987,41 @@ impl PluginNodeServer {
             peers.iter().map(|p| p.id.clone())
         );
 
-        let rpc_arc = get_rpc(&self.rpc_path).await;
-        let mut rpc = rpc_arc.lock().await;
+        // Reconnecting is best effort and must never stall other
+        // operations: an unreachable peer (e.g. a stale peerlist entry)
+        // makes `connect` hang for minutes. So each attempt gets its own
+        // RPC connection instead of the shared one other calls (e.g.
+        // `lsp_invoice`) wait on, a timeout, and runs next to the others.
+        use futures::StreamExt;
+        futures::stream::iter(peers)
+            .for_each_concurrent(RECONNECT_CONCURRENCY, |r| {
+                let rpc_path = self.rpc_path.clone();
+                async move {
+                    trace!("Calling connect: {:?} (plugin)", &r.id);
+                    let res = match cln_rpc::ClnRpc::new(&rpc_path).await {
+                        Ok(mut rpc) => {
+                            tokio::time::timeout(RECONNECT_TIMEOUT, rpc.call_typed(&r)).await
+                        }
+                        Err(e) => {
+                            warn!("Could not open RPC to connect to {}: {:?} (plugin)", &r.id, e);
+                            return;
+                        }
+                    };
+                    trace!("Connect returned: {:?} -> {:?} (plugin)", &r.id, res);
 
-        for r in peers {
-            trace!("Calling connect: {:?} (plugin)", &r.id);
-            let res = rpc.call_typed(&r).await;
-            trace!("Connect returned: {:?} -> {:?} (plugin)", &r.id, res);
-
-            match res {
-                Ok(r) => info!("Connection to {} established: {:?} (plugin)", &r.id, r),
-                Err(e) => warn!("Could not connect to {}: {:?} (plugin)", &r.id, e),
-            }
-        }
+                    match res {
+                        Ok(Ok(c)) => {
+                            info!("Connection to {} established: {:?} (plugin)", &c.id, c)
+                        }
+                        Ok(Err(e)) => warn!("Could not connect to {}: {:?} (plugin)", &r.id, e),
+                        Err(_) => warn!(
+                            "Connecting to {} timed out after {:?} (plugin)",
+                            &r.id, RECONNECT_TIMEOUT
+                        ),
+                    }
+                }
+            })
+            .await;
         return Ok(());
     }
 
@@ -1091,8 +1150,8 @@ impl PluginNodeServer {
     async fn get_reconnect_peers(
         &self,
     ) -> Result<Vec<cln_rpc::model::requests::ConnectRequest>, Error> {
-        let rpc_arc = get_rpc(&self.rpc_path).await;
-        let mut rpc = rpc_arc.lock().await;
+        // Own connection: don't queue behind, or hold up, the shared one.
+        let mut rpc = cln_rpc::ClnRpc::new(&self.rpc_path).await?;
         let peers = self.list_peers(&mut rpc).await?;
 
         let mut requests: Vec<cln_rpc::model::requests::ConnectRequest> = peers
