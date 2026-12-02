@@ -28,6 +28,7 @@ from gltesting import scheduler_grpc as schedgrpc
 from gltesting.identity import Identity
 from gltesting.node import NodeProcess
 from gltesting.utils import Network, NodeVersion, SignerVersion
+from gltesting.exposure import Exposure
 
 from clnvm import ClnVersionManager
 
@@ -109,7 +110,7 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
 
     @property
     def grpc_addr(self):
-        return f"https://localhost:{self.grpc_port}"
+        return Exposure.from_env().uri(self.grpc_port)
 
     async def run(self):
         """Entrypoint for the async runtime to take over."""
@@ -145,7 +146,7 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
         from rich.pretty import pprint
         pprint(self.nodes)
         raise NotFoundError(
-            f"No node with node_id={node_id} found in gltesting scheduler, do you need to register it first?"
+            f"No node with node_id={node_id.hex()} found in gltesting scheduler, do you need to register it first?"
         )
 
     def add_invite_codes(self, codes: List[schedpb.InviteCode]):
@@ -314,11 +315,12 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
             start_time = time.perf_counter()
             timeout = 10
             print("Waiting for node to become reachable")
+            probe = (Exposure.from_env().probe_host, n.process.grpc_port)
             while True:
                 try:
                     print("Pinging")
                     with socket.create_connection(
-                        ("localhost", n.process.grpc_port), timeout=0.1
+                        probe, timeout=0.1
                     ):
                         print("Successfully connected to grpc port")
                         break
@@ -327,7 +329,7 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
                     time.sleep(0.1)
                     if time.perf_counter() - start_time >= timeout:
                         raise TimeoutError(
-                            f"Waited too for port localhost:{n.process.grpc_port} to become reachable"
+                            f"Waited too for {probe} to become reachable"
                         )
             # TODO Actually wait for the port to be accessible
             time.sleep(1)

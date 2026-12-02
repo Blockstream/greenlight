@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Added
 
 - `ExternalBitcoinD` and `BITCOIND_EXTERNAL=1`: run the test harness against an already running bitcoind on regtest, signet, testnet or testnet4. GL nodes follow pyln's `TEST_NETWORK` instead of always using regtest.
+- `GL_ADVERTISE_HOST`, `GL_BIND_HOST` and `GL_SCHEDULER_PORT` (`gltestserver run --advertise-host`, `--bind-host`, `--scheduler-port`): serve the scheduler and the nodes to clients on other hosts. They set the URIs handed out, the interface the nodes listen on, a fixed scheduler port, and the certificate SANs. Unset, everything stays on `localhost`.
 
 ### Changed
 

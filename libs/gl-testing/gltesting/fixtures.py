@@ -29,6 +29,7 @@ from pyln.testing.fixtures import directory as str_directory
 from decimal import Decimal
 from gltesting.grpcweb import GrpcWebProxy, NodeHandler
 from gltesting.lnurl_server import LnurlServer
+from gltesting.exposure import Exposure
 from clnvm import ClnVersionManager
 import glclient
 
@@ -160,7 +161,7 @@ def nobody_id(users_id):
 
 @pytest.fixture()
 def scheduler(scheduler_id, bitcoind):
-    grpc_port = reserve()
+    grpc_port = Exposure.from_env().scheduler_port or reserve()
 
     # Use a proxy instead of a direct connection. This allows us to
     # control feerates for GL nodes, and they will match non-GL nodes

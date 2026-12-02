@@ -3,6 +3,11 @@ from gltesting import fixtures
 from inspect import isgeneratorfunction
 from pathlib import Path
 from gltesting.external_bitcoind import ExternalBitcoinD
+from gltesting.exposure import (
+    ENV_ADVERTISE_HOST,
+    ENV_BIND_HOST,
+    ENV_SCHEDULER_PORT
+    )
 from pyln.testing.utils import BitcoinD
 from rich.console import Console
 from rich.logging import RichHandler
@@ -137,8 +142,23 @@ def cli():
     type=click.Path(),
     help="Where to store the metadata.json and .envrc files"
 )
-def run(directory, metadata=None):
+@click.option("--advertise-host", envvar=ENV_ADVERTISE_HOST,
+              help="Host or IP clients use to reach the scheduler and nodes. Default: localhost.")
+@click.option("--bind-host", envvar=ENV_BIND_HOST,
+              help="Interface the nodes listen on, e.g. 0.0.0.0. Default: 127.0.0.1.")
+@click.option("--scheduler-port", type=int, envvar=ENV_SCHEDULER_PORT,
+              help="Fixed scheduler port. Default: a random free port.")
+
+def run(directory, metadata=None, advertise_host=None, bind_host=None, scheduler_port=None):
     """Start a gl-testserver instance to test against."""
+    
+    for var, value in (
+        (ENV_ADVERTISE_HOST, advertise_host),
+        (ENV_BIND_HOST, bind_host),
+        (ENV_SCHEDULER_PORT, scheduler_port),
+    ):
+        if value is not None:
+            os.environ[var] = str(value)
     if not directory:
         directory = Path(tempfile.gettempdir())
     else:
