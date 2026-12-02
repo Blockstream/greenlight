@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Condition
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Callable
 
 import purerpc
 import anyio
@@ -49,6 +49,7 @@ class Node:
     def rpc(self) -> LightningRpc:
         return LightningRpc(self.directory / str(self.network) / "lightning-rpc")
 
+NodeHook = Callable[[Node], None]
 
 @dataclass
 class Challenge:
@@ -86,6 +87,7 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
         self.challenges: List[Challenge] = []
         self.next_challenge: int = 1
         self.nodes: List[Node] = []
+        self.node_started_hooks: List[NodeHook] = []
         self.versions = enumerate_cln_versions()
         self.bitcoind = bitcoind
         self.invite_codes: List[str] = []
@@ -333,6 +335,8 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
                         )
             # TODO Actually wait for the port to be accessible
             time.sleep(1)
+            for hook in self.node_started_hooks:
+                hook(n)
             with n.condition:
                 n.condition.notify_all()
         except Exception as e:

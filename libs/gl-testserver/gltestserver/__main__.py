@@ -8,11 +8,12 @@ from gltesting.exposure import (
     ENV_BIND_HOST,
     ENV_SCHEDULER_PORT
     )
+from gltesting.peers import ENV_PEERS, parse_peers
 from pyln.testing.utils import BitcoinD
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.pretty import pprint
-from typing import Any, List, Union
+from typing import Any, List, Union, Optional
 import click
 import gltesting
 import json
@@ -122,6 +123,16 @@ def build(base_dir: Path):
     )
 
 
+def _validate_peers(ctx: click.Context, param: click.Parameter, value: Optional[str]) -> Optional[str]:
+    """Reject malformed --peers at startup instead of at first Schedule"""
+    if value:
+        try:
+            parse_peers(value)
+        except ValueError as e:
+            raise click.BadParameter(str(e)) from e
+    return value
+
+
 @click.group()
 def cli():
     pass
@@ -148,14 +159,16 @@ def cli():
               help="Interface the nodes listen on, e.g. 0.0.0.0. Default: 127.0.0.1.")
 @click.option("--scheduler-port", type=int, envvar=ENV_SCHEDULER_PORT,
               help="Fixed scheduler port. Default: a random free port.")
-
-def run(directory, metadata=None, advertise_host=None, bind_host=None, scheduler_port=None):
+@click.option("--peers", envvar=ENV_PEERS, callback=_validate_peers,
+              help="Comma-separated <node_id>@<host>:<port> peers every node is seeded with.")
+def run(directory, metadata=None, advertise_host=None, bind_host=None, scheduler_port=None, peers=None):
     """Start a gl-testserver instance to test against."""
     
     for var, value in (
         (ENV_ADVERTISE_HOST, advertise_host),
         (ENV_BIND_HOST, bind_host),
         (ENV_SCHEDULER_PORT, scheduler_port),
+        (ENV_PEERS, peers)
     ):
         if value is not None:
             os.environ[var] = str(value)

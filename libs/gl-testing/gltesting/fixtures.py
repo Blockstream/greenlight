@@ -30,6 +30,7 @@ from decimal import Decimal
 from gltesting.grpcweb import GrpcWebProxy, NodeHandler
 from gltesting.lnurl_server import LnurlServer
 from gltesting.exposure import Exposure
+from gltesting.peers import peers_from_env, peer_connector
 from clnvm import ClnVersionManager
 import glclient
 
@@ -198,6 +199,9 @@ def scheduler(scheduler_id, bitcoind):
     btcproxy.mock_rpc("estimatesmartfee", mock_estimatesmartfee)
 
     s = Scheduler(bitcoind=btcproxy, grpc_port=grpc_port, identity=scheduler_id)
+    peers = peers_from_env()
+    if peers:
+        s.node_started_hooks.append(peer_connector(peers))
     logger.debug(f"Scheduler is running at {s.grpc_addr}")
     os.environ.update(
         {

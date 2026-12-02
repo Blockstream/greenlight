@@ -36,3 +36,16 @@ def test_scheduler_duplicate_node(scheduler, clients):
     r = c.register(configure=False)
     with pytest.raises(Exception):
         r = c.register(configure=False)
+
+
+def test_node_started_hooks(scheduler, clients):
+    """Hooks run once per node start, before Schedule returns."""
+    started = []
+    scheduler.node_started_hooks.append(lambda n: started.append(n.node_id))
+
+    c = clients.new()
+    c.register(configure=True)
+    c.scheduler().schedule()
+    c.scheduler().schedule()  # already running: no second run
+
+    assert started == [c.node_id]
