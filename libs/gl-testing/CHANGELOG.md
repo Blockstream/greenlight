@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - `ExternalBitcoinD` and `BITCOIND_EXTERNAL=1`: run the test harness against an already running bitcoind on regtest, signet, testnet or testnet4. GL nodes follow pyln's `TEST_NETWORK` instead of always using regtest.
 
+### Changed
+
+- The mock scheduler answers lookups of unknown nodes with gRPC `NOT_FOUND`, like the real one, instead of a generic error. `Recover` for an unknown node fails this way before signing a certificate.
+
 ## [0.4.0] - 2026-10-12
 
 ### Added

@@ -21,6 +21,7 @@ from glclient import greenlight_pb2 as greenlightpb
 from glclient import scheduler_pb2 as schedpb
 from pyln.client import LightningRpc
 from pyln.testing.utils import BitcoinD
+from purerpc.grpclib.exceptions import NotFoundError
 
 from gltesting import certs
 from gltesting import scheduler_grpc as schedgrpc
@@ -143,7 +144,7 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
                 return n
         from rich.pretty import pprint
         pprint(self.nodes)
-        raise ValueError(
+        raise NotFoundError(
             f"No node with node_id={node_id} found in gltesting scheduler, do you need to register it first?"
         )
 
@@ -252,6 +253,8 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
         assert challenge is not None
         assert challenge.node_id == req.node_id
         assert challenge.scope == schedpb.ChallengeScope.RECOVER
+        # Raise NOT_FOUND before we sign anything for an unknown node
+        self.get_node(challenge.node_id)
         # TODO Verify that the response matches the challenge.
         hex_node_id = challenge.node_id.hex()
 

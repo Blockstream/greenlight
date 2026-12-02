@@ -23,6 +23,11 @@ def test_scheduler_recover(scheduler, clients):
     assert((c.directory / "device.crt").exists())
     assert((c.directory / "device-key.pem").exists())
 
+def test_scheduler_recover_unknown_node(scheduler, clients):
+    c = clients.new()
+    with pytest.raises(Exception, match="No node with node_id"):
+        c.recover(configure=False)
+
 
 def test_scheduler_duplicate_node(scheduler, clients):
     """The scheduler must fail duplicate register calls
