@@ -6,15 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
-## Unreleased
+### Added
+
+- `DeviceStorage` and `SignerConfig::device_storage` for device-local signer metadata, scoped by node and network.
+- Reusable `FileDeviceStorage`, available through the optional `file-storage` feature and shared by the CLI and language bindings.
 
 ### Changed
 
 - **BREAKING**: RPC request-context signatures now cover the gRPC method, so a node can no longer present a signed request as a different RPC. Signers ignore contexts signed by older clients, so upgrade clients and signers together. See the security reference.
+- State signature checks default to Hard. Soft requires persistent device storage and is limited to one successful state snapshot migration before switching to Hard. Rejected requests leave migration available; marker-write failures close the allowance. Requesting Soft after migration starts in Hard with a warning.
 
 ### Fixed
 
 - Validate the `Configure` close address against the signer's network before adding it to the allowlist.
+- Rejected signer requests no longer retain incoming state or changes made during processing. Authorization and VLS handling use a scratch state that is committed only after success.
 
 ## [0.8.0] - 2026-11-18
 
