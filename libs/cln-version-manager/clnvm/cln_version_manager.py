@@ -28,6 +28,7 @@ BASE_URL = "https://storage.googleapis.com/greenlight-artifacts/cln"
 MANIFEST_URL = f"{BASE_URL}/manifest.json"
 PUBKEY_FINGERPRINT = "1E832A80A25B69C6C7123285AB5187B13F8DD139"
 PUBKEY_URL = f"{BASE_URL}/{PUBKEY_FINGERPRINT}.pub"
+_HTTP_TIMEOUT = (5, 30)  # Connect and read timeouts in seconds.
 _LIGHTNINGD_REL_PATH = Path("usr/local/bin/lightningd")
 _BIN_REL_PATH = Path("usr/local/bin")
 GPG_OPTS = ["--no-default-keyring", "--keyring=/tmp/clnvm-keyring.gpg"]
@@ -116,7 +117,7 @@ def _ensure_pubkey() -> Path:
 
     if not pubkey_path.exists():
         logger.debug("Fetching public key from %s", PUBKEY_URL)
-        pubkey_response = requests.get(PUBKEY_URL)
+        pubkey_response = requests.get(PUBKEY_URL, timeout=_HTTP_TIMEOUT)
         if pubkey_response.status_code != 200:
             raise ValueError(
                 f"Failed to fetch public key: {pubkey_response.status_code}"
@@ -222,7 +223,7 @@ class ClnVersionManager:
 
     def update(self) -> None:
         """Fetch the manifest, and populate our list of versions."""
-        manifest = requests.get(MANIFEST_URL).json()
+        manifest = requests.get(MANIFEST_URL, timeout=_HTTP_TIMEOUT).json()
         versions = [
             VersionDescriptor(
                 tag=k,
@@ -370,17 +371,6 @@ class ClnVersionManager:
         tag = cln_version.tag
         logger.info("Downloading version %s to %s", tag, target_path)
 
-        # Retrieve the version from the provided url
-        response = requests.get(cln_version.url, stream=True)
-        if response.status_code != 200:
-            logger.warning(
-                "Failed to retrieve %s: %s - %s",
-                tag,
-                response.status_code,
-                response.content[:124],
-            )
-            raise Exception(f"Failed to find version {tag}")
-
         # Write to a temporary file and compute hash in one pass
         import tempfile
 
@@ -389,11 +379,23 @@ class ClnVersionManager:
 
         try:
             m = hashlib.sha256()
-            with open(tmp_file, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        m.update(chunk)
+            with requests.get(
+                cln_version.url, stream=True, timeout=_HTTP_TIMEOUT
+            ) as response:
+                if response.status_code != 200:
+                    logger.warning(
+                        "Failed to retrieve %s: %s - %s",
+                        tag,
+                        response.status_code,
+                        response.content[:124],
+                    )
+                    raise Exception(f"Failed to find version {tag}")
+
+                with open(tmp_file, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            m.update(chunk)
 
             content_sha = m.hexdigest()
             logger.debug("Downloaded version %s with checksum %s", tag, content_sha)
