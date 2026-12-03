@@ -400,6 +400,8 @@ pub fn set_log_level(level: logging::LogLevel) {
 pub enum Network {
     BITCOIN,
     REGTEST,
+    SIGNET,
+    TESTNET,
 }
 
 impl From<Network> for gl_client::bitcoin::Network {
@@ -407,6 +409,8 @@ impl From<Network> for gl_client::bitcoin::Network {
         match n {
             Network::BITCOIN => gl_client::bitcoin::Network::Bitcoin,
             Network::REGTEST => gl_client::bitcoin::Network::Regtest,
+            Network::SIGNET => gl_client::bitcoin::Network::Signet,
+            Network::TESTNET => gl_client::bitcoin::Network::Testnet,
         }
     }
 }

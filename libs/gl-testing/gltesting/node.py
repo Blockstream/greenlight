@@ -2,6 +2,7 @@ import psutil
 from pathlib import Path
 from gltesting.identity import Identity
 from gltesting.utils import NodeVersion
+from gltesting.exposure import Exposure
 from binascii import hexlify
 from glclient import greenlight_pb2_grpc as nodegrpc
 from glclient import greenlight_pb2 as nodepb
@@ -124,10 +125,10 @@ class NodeProcess(TailableProc):
         # Need to add the subdaemon directory to PATH so the
         # signerproxy can find the version.
         libexec_path = self.executable.parent.parent / 'libexec' / 'c-lightning'
-
         self.grpc_port = reserve()
-        self.bind = f"127.0.0.1:{self.grpc_port}"
-        self.grpc_uri = f"https://localhost:{self.grpc_port}"
+        exposure = Exposure.from_env()
+        self.bind = f"{exposure.bind_host}:{self.grpc_port}"
+        self.grpc_uri = exposure.uri(self.grpc_port)
         self.env.update({
             "GL_CERT_PATH": self.directory / "certs",
             "PATH": f"{self.version.lightningd.parent}:{libexec_path}:{path}",

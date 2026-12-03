@@ -12,7 +12,6 @@ from pathlib import Path
 import logging
 import sys
 from pyln.testing.fixtures import (
-    bitcoind,
     teardown_checks,
     node_cls,
     test_name,
@@ -21,11 +20,17 @@ from pyln.testing.fixtures import (
     test_base_dir,
     jsonschemas,
 )
+from pyln.testing.fixtures import bitcoind as _pyln_bitcoind
+from pyln.testing.utils import TEST_NETWORK
+from bitcoin.rpc import JSONRPCError
 from gltesting.network import node_factory
+from gltesting.external_bitcoind import ExternalBitcoinD, external_bitcoind_enabled
 from pyln.testing.fixtures import directory as str_directory
 from decimal import Decimal
 from gltesting.grpcweb import GrpcWebProxy, NodeHandler
 from gltesting.lnurl_server import LnurlServer
+from gltesting.exposure import Exposure
+from gltesting.peers import peers_from_env, peer_connector
 from clnvm import ClnVersionManager
 import glclient
 
@@ -47,6 +52,39 @@ logger = logging.getLogger(__name__)
 # reporting ``v25.12`` matches ``v25.12gl1``.
 LOWEST_SUPPORTED_VERSION = "v23.08"
 HIGHEST_SUPPORTED_VERSION = glclient.__version__
+
+@pytest.fixture()
+def bitcoind(directory, teardown_checks):
+    """The bitcoind backing every node in the test.
+
+    By default this is pyln-testing's own fixture: a fresh regtest
+    bitcoind with 101 blocks mined. With `BITCOIND_EXTERNAL=1` it is an
+    `ExternalBitcoinD` configured from the `BITCOIND_*` environment
+    variables.
+    """
+    if not external_bitcoind_enabled():
+        yield from _pyln_bitcoind.__pytest_wrapped__.obj(directory, teardown_checks)
+        return
+
+    btc = ExternalBitcoinD.from_env(bitcoin_dir=Path(directory) / "bitcoind-external")
+    # pyln reads TEST_NETWORK at import time for every non-GL node, so
+    # it cannot be fixed up here: it has to match up front.
+    if btc.network != TEST_NETWORK:
+        raise ValueError(
+            f"External bitcoind is on '{btc.network}' but TEST_NETWORK='{TEST_NETWORK}'. "
+            f"Export TEST_NETWORK={btc.network} before running pytest."
+        )
+    btc.start()
+    if btc.can_mine and btc.rpc.getblockcount() < 101:
+        btc.generate_block(101 - btc.rpc.getblockcount())
+    elif not btc.can_mine:
+        try:
+            logger.info("External %s wallet balance: %s BTC", btc.network, btc.wallet_balance())
+        except JSONRPCError as e:
+            logger.warning("Cannot read external wallet balance (set BITCOIND_WALLET?): %s", e)
+
+    yield btc
+    btc.stop()
 
 
 @pytest.fixture(autouse=True)
@@ -124,7 +162,7 @@ def nobody_id(users_id):
 
 @pytest.fixture()
 def scheduler(scheduler_id, bitcoind):
-    grpc_port = reserve()
+    grpc_port = Exposure.from_env().scheduler_port or reserve()
 
     # Use a proxy instead of a direct connection. This allows us to
     # control feerates for GL nodes, and they will match non-GL nodes
@@ -161,6 +199,9 @@ def scheduler(scheduler_id, bitcoind):
     btcproxy.mock_rpc("estimatesmartfee", mock_estimatesmartfee)
 
     s = Scheduler(bitcoind=btcproxy, grpc_port=grpc_port, identity=scheduler_id)
+    peers = peers_from_env()
+    if peers:
+        s.node_started_hooks.append(peer_connector(peers))
     logger.debug(f"Scheduler is running at {s.grpc_addr}")
     os.environ.update(
         {
