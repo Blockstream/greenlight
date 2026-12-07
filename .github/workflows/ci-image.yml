@@ -1,0 +1,48 @@
+# Registry destination and OIDC publisher settings are configured through repository secrets and environments.
+name: CI image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docker/ci.Dockerfile
+      - .github/workflows/ci-image.yml
+  pull_request:
+    paths:
+      - docker/ci.Dockerfile
+      - .github/workflows/ci-image.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Build CI image
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build docker/ci.Dockerfile
+        run: docker build -f docker/ci.Dockerfile docker
+
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: read
+      id-token: write
+    uses: Blockstream/ci-components/.github/workflows/publish.yml@v1
+    with:
+      environment: production
+      context: docker
+      dockerfile: docker/ci.Dockerfile
+    secrets:
+      workload-identity-provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      image: ${{ secrets.GAR_IMAGE }}
