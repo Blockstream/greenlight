@@ -1,4 +1,4 @@
-FROM python:3.9-bullseye
+FROM harbor.blockstream.io/docker/library/python:3.9-bullseye
 
 SHELL ["/bin/bash", "-c"]
 

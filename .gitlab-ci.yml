@@ -1,6 +1,6 @@
 variables:
   GIT_DEPTH: 1
-  CI_IMAGE: blockstream/gli-ci
+  CI_IMAGE: us-central1-docker.pkg.dev/blockstream/public/gli-ci
 
 stages:
   - build
@@ -10,6 +10,10 @@ default:
   image: ${CI_IMAGE}:${CI_IMAGE_VER} # set in CI env vars
 
 include:
+  - component: $CI_SERVER_FQDN/infrastructure/devops/gitlab-components/gcp-wif-auth/gcp-auth@v1
+    inputs:
+      service_account_email: container-uploader-acct@blockstream.iam.gserviceaccount.com
+      disable_auth_job: true
   - gitlab/**.yml
 
 ## disables MR-triggered pipelines and allows only branch-triggered pipelines
