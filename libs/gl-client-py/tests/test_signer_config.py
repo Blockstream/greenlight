@@ -4,6 +4,18 @@ import glclient
 from glclient import native
 
 
+@pytest.fixture(autouse=True)
+def default_credentials(monkeypatch):
+    """`Credentials()` must use the built-in certificates.
+
+    Other tests export GL_CA_CRT and the GL_NOBODY_* paths into the
+    process environment, pointing at their own temporary directories,
+    which may be gone by the time these tests run on the same worker.
+    """
+    for var in ("GL_CA_CRT", "GL_NOBODY_CRT", "GL_NOBODY_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.mark.parametrize("constructor", [glclient.Signer, native.Signer])
 def test_hard_default_does_not_open_device_storage(constructor, tmp_path):
     path = tmp_path / "not-a-directory"
