@@ -541,6 +541,13 @@ impl State {
     }
 
     /// Sign signer-owned entries missing signatures. Peer address hints are written by the node.
+    ///
+    /// Each newly signed live entry also gets its version bumped. The node
+    /// only accepts a signature-only update at the same version when its
+    /// stored value is identical, so an entry whose stored value differs
+    /// would otherwise never get its signature persisted, and would stay
+    /// unsigned in the tower. A newer version always wins the node's merge.
+    /// Tombstones keep their version.
     pub fn resign_signatures<F>(&mut self, mut signer: F) -> anyhow::Result<usize>
     where
         F: FnMut(&str, u64, &[u8]) -> anyhow::Result<Vec<u8>>,
@@ -549,6 +556,11 @@ impl State {
         for (key, entry) in self.values.iter_mut() {
             if key.starts_with(PEER_PREFIX) || !entry.signature.is_empty() {
                 continue;
+            }
+            // Stop one short of TOMBSTONE_VERSION so a bump can never turn a
+            // live entry into a tombstone.
+            if entry.version < TOMBSTONE_VERSION - 1 {
+                entry.version += 1;
             }
             let value = entry.canonical_value_bytes()?;
             let signature = signer(key, entry.version, &value)?;
@@ -1541,10 +1553,70 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(changed, 1);
         assert_eq!(state.values.get("signed").unwrap().signature, vec![9, 9]);
+        assert_eq!(state.values.get("signed").unwrap().version, 1);
         assert_eq!(
             state.values.get("unsigned").unwrap().signature,
             vec![1, 2, 3, 4]
         );
+        assert_eq!(state.values.get("unsigned").unwrap().version, 3);
+    }
+
+    #[test]
+    fn resign_signs_the_bumped_version_and_keeps_tombstones() {
+        let live_key = format!("{CHANNEL_PREFIX}/live");
+        let dead_key = format!("{CHANNEL_PREFIX}/dead");
+        let peer_key = format!("{PEER_PREFIX}/02aa");
+        let mut state = mk_state(vec![
+            (live_key.as_str(), 0, json!({"v": 1})),
+            (peer_key.as_str(), 4, json!({"v": 2})),
+        ]);
+        state.values.insert(
+            dead_key.clone(),
+            StateEntry::new(TOMBSTONE_VERSION, serde_json::Value::Null),
+        );
+
+        let mut signed_versions = BTreeMap::new();
+        state
+            .resign_signatures(|key, version, _| {
+                signed_versions.insert(key.to_string(), version);
+                Ok(vec![7])
+            })
+            .unwrap();
+
+        // The signature covers the bumped version, not the stale one.
+        assert_eq!(signed_versions.get(&live_key), Some(&1));
+        assert_eq!(state.values.get(&live_key).unwrap().version, 1);
+        // Tombstones are signed in place.
+        assert_eq!(signed_versions.get(&dead_key), Some(&TOMBSTONE_VERSION));
+        assert_eq!(
+            state.values.get(&dead_key).unwrap().version,
+            TOMBSTONE_VERSION
+        );
+        // Peer hints belong to the node: neither signed nor bumped.
+        assert!(!signed_versions.contains_key(&peer_key));
+        assert_eq!(state.values.get(&peer_key).unwrap().version, 4);
+    }
+
+    /// Regression for unsigned version-0 `nodestates/` entries that stayed
+    /// unsigned in the tower: the node holds one value at version 0, the
+    /// signer holds a different value at version 0 and signs it. Without the
+    /// bump the node's merge drops the signature-only update, because the
+    /// values differ.
+    #[test]
+    fn resigned_entry_reaches_node_even_when_values_differ() {
+        let key = format!("{NODE_STATE_PREFIX}/02aa");
+        let mut node = mk_state(vec![(key.as_str(), 0, json!({"stored": true}))]);
+        let mut signer = mk_state(vec![(key.as_str(), 0, json!({"stored": false}))]);
+        let sketch = node.sketch();
+
+        signer.resign_signatures(|_, _, _| Ok(vec![5, 5])).unwrap();
+        let diff = sketch.diff_state(&signer);
+        node.merge(&diff).unwrap();
+
+        let entry = node.values.get(&key).unwrap();
+        assert_eq!(entry.version, 1);
+        assert_eq!(entry.signature, vec![5, 5]);
+        assert_eq!(entry.value, json!({"stored": false}));
     }
 
     #[test]
