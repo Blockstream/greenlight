@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use lightning_signer::bitcoin::Transaction;
 use lightning_signer::channel::{Channel, ChannelId, ChannelSlot};
 use lightning_signer::node::Node;
+use lightning_signer::util::velocity::VelocityControl;
 use vls_protocol::model::Htlc;
 use vls_protocol::msgs::Message;
 
@@ -175,6 +176,29 @@ fn check_tx(tx: &Transaction, input_sat: u64, cap_sat: u64, kind: &str) -> Resul
         cap_sat,
         kind,
     )
+}
+
+/// VLS can approve an unknown destination after its policy check returns
+/// early, skipping its fee counter. Stage the miner fee for either approval
+/// path and persist it only once signing succeeds.
+pub(super) fn stage_wallet_fee(message: &Message, node: &Node) -> Result<Option<VelocityControl>> {
+    let psbt = match message {
+        Message::SignWithdrawal(m) => m.psbt.0.psbt(),
+        Message::SignHtlcTxMingle(m) => m.psbt.0.psbt(),
+        Message::SignAnchorspend(m) => m.psbt.0.psbt(),
+        _ => return Ok(None),
+    };
+    let fee_msat = psbt
+        .fee()
+        .context("calculating wallet transaction fee")?
+        .to_sat()
+        .checked_mul(1000)
+        .context("wallet fee overflows msat")?;
+    let mut fees = node.get_state().fee_velocity_control.clone();
+    if !fees.insert(node.get_clock().now().as_secs(), fee_msat) {
+        bail!("wallet fee exceeds cumulative on-chain fee allowance");
+    }
+    Ok(Some(fees))
 }
 
 // VLS builds phase-2 outputs directly from these values, including only the
@@ -404,6 +428,40 @@ mod tests {
         .unwrap();
         let node = signer.handler().unwrap().node().clone();
         (signer, node)
+    }
+
+    // Small finite limits and a fixed clock keep window-boundary tests deterministic.
+    fn limited_signer() -> (Signer, Arc<lightning_signer::util::clock::ManualClock>) {
+        use lightning_signer::policy::simple_validator::make_default_simple_policy;
+        use lightning_signer::util::clock::ManualClock;
+        use lightning_signer::util::velocity::{VelocityControlIntervalType, VelocityControlSpec};
+        let mut signer = Signer::new_with_config(
+            vec![1; 32],
+            Network::Bitcoin,
+            crate::credentials::Nobody::default(),
+            crate::signer::SignerConfig {
+                state_signature_mode: crate::signer::StateSignatureMode::Hard,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut policy = make_default_simple_policy(signer.network);
+        policy.global_velocity_control = VelocityControlSpec {
+            interval_type: VelocityControlIntervalType::Hourly,
+            limit_msat: 2_000_010,
+        };
+        policy.fee_velocity_control = VelocityControlSpec {
+            interval_type: VelocityControlIntervalType::Hourly,
+            limit_msat: 250_000,
+        };
+        signer.services.validator_factory =
+            Arc::new(super::super::routing_policy::RoutingValidatorFactory::new(
+                policy,
+                signer.fee_budget_limits,
+            ));
+        let clock = Arc::new(ManualClock::new(signer.services.clock.now()));
+        signer.services.clock = clock.clone();
+        (signer, clock)
     }
 
     fn channel_fixture() -> (Signer, Arc<Node>, HsmRequestContext) {
@@ -734,6 +792,237 @@ mod tests {
         .unwrap();
         record(&request).unwrap();
         assert_eq!(node.get_state().invoices[&hash].amount_msat, 4_000_000);
+    }
+
+    #[tokio::test]
+    async fn signed_snapshot_preserves_payment_velocity_and_fulfillment() {
+        use crate::pb::HsmRequest;
+        use vls_protocol::msgs::{GetHeartbeat, SerBolt};
+        let (signer, _) = limited_signer();
+        let node = signer.handler().unwrap().node().clone();
+        let (mut pay, hash) = amountless_payment();
+        let now = signer.services.clock.now().as_secs();
+        record_invoice(
+            &model::Request::Pay(pay.clone()),
+            &node,
+            signer.services.persister.as_ref(),
+            now,
+        )
+        .unwrap();
+        assert!(node
+            .add_keysend(node.get_id(), PaymentHash([8; 32]), 10)
+            .unwrap());
+        {
+            let mut state = node.get_state();
+            state.payments.get_mut(&hash).unwrap().preimage = Some(PaymentPreimage([3; 32]));
+            signer
+                .services
+                .persister
+                .update_node(&node.get_id(), &state)
+                .unwrap();
+        }
+        let heartbeat = HsmRequest {
+            raw: GetHeartbeat {}.as_vec(),
+            ..Default::default()
+        };
+        let snapshot = signer
+            .process_request(heartbeat.clone())
+            .await
+            .unwrap()
+            .signer_state;
+        let (restarted, _) = limited_signer();
+        restarted
+            .process_request(HsmRequest {
+                signer_state: snapshot,
+                ..heartbeat
+            })
+            .await
+            .unwrap();
+
+        let node = restarted.handler().unwrap().node().clone();
+        assert_eq!(
+            node.get_state().payments[&hash].preimage,
+            Some(PaymentPreimage([3; 32]))
+        );
+        assert_eq!(node.get_state().velocity_control.velocity(), 2_000_010);
+        assert!(!node
+            .add_keysend(node.get_id(), PaymentHash([9; 32]), 1)
+            .unwrap());
+        pay.amount_msat = Some(model::cln::Amount { msat: 1 });
+        let preapproval = Message::PreapproveInvoice(vls_protocol::msgs::PreapproveInvoice {
+            invstring: vls_protocol::serde_bolt::WireString(pay.bolt11.as_bytes().to_vec()),
+        });
+        let requests = [model::Request::Pay(pay)];
+        let error =
+            super::super::record_payment_context(&preapproval, &requests, &node).unwrap_err();
+        assert!(error.to_string().contains("pending or fulfilled"));
+        super::super::record_payment_context(
+            &Message::GetHeartbeat(GetHeartbeat {}),
+            &requests,
+            &node,
+        )
+        .unwrap();
+        assert_eq!(node.get_state().invoices[&hash].amount_msat, 2_000_000);
+    }
+
+    #[tokio::test]
+    async fn signer_with_earlier_clock_preserves_both_velocity_counters() {
+        use crate::pb::HsmRequest;
+        use lightning_signer::util::clock::Clock;
+        use std::time::Duration;
+        use vls_protocol::msgs::{GetHeartbeat, SerBolt};
+
+        let (signer, clock) = limited_signer();
+        let (restarted, earlier_clock) = limited_signer();
+        let node = signer.handler().unwrap().node().clone();
+        let earlier = earlier_clock.now();
+        let interval = node.get_state().velocity_control.bucket_interval;
+        clock.set(earlier + Duration::from_secs(u64::from(interval)));
+        {
+            let mut state = node.get_state();
+            assert!(state.velocity_control.insert(clock.now().as_secs(), 1_000));
+            assert!(state
+                .fee_velocity_control
+                .insert(clock.now().as_secs(), 2_000));
+            node.get_persister()
+                .update_node(&node.get_id(), &state)
+                .unwrap();
+        }
+        let heartbeat = HsmRequest {
+            raw: GetHeartbeat {}.as_vec(),
+            ..Default::default()
+        };
+        let snapshot = signer
+            .process_request(heartbeat.clone())
+            .await
+            .unwrap()
+            .signer_state;
+        restarted
+            .process_request(HsmRequest {
+                signer_state: snapshot,
+                ..heartbeat
+            })
+            .await
+            .unwrap();
+
+        let handler = restarted.handler().unwrap();
+        let mut state = handler.node().get_state();
+        assert!(state.velocity_control.insert(earlier.as_secs(), 100));
+        assert_eq!(state.velocity_control.velocity(), 1_100);
+        assert!(state.fee_velocity_control.insert(earlier.as_secs(), 100));
+        assert_eq!(state.fee_velocity_control.velocity(), 2_100);
+    }
+
+    #[tokio::test]
+    async fn signed_wallet_fee_is_shared_across_handlers() {
+        use crate::pb::HsmRequest;
+        use lightning_signer::bitcoin::{
+            psbt::Psbt, transaction::Version, Address, Amount, ScriptBuf, TxOut,
+        };
+        use lightning_signer::wallet::Wallet;
+        use vls_protocol::model::{PubKey, Utxo};
+        use vls_protocol::msgs::{
+            GetHeartbeat, SerBolt, SignAnchorspend, SignHtlcTxMingle, SignWithdrawal,
+        };
+        use vls_protocol::psbt::StreamedPSBT;
+        use vls_protocol::serde_bolt::Array;
+
+        let (signer, _) = limited_signer();
+        let node = signer.handler().unwrap().node().clone();
+        let destination = Address::p2wsh(&ScriptBuf::new(), signer.network);
+        // Exercise VLS's explicit-approval path in the permissive build and
+        // its allowlist path in the strict build.
+        #[cfg(not(feature = "permissive"))]
+        node.add_allowlist(&[destination.to_string()]).unwrap();
+        let mut payment = tx(50_000);
+        payment.output[0].script_pubkey = destination.script_pubkey();
+        let prevout = payment.input[0].previous_output;
+        let mut psbt = Psbt::from_unsigned_tx(payment).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(50_250),
+            script_pubkey: node
+                .get_native_address(&"m/1".parse().unwrap())
+                .unwrap()
+                .script_pubkey(),
+        });
+        let withdrawal = |psbt| SignWithdrawal {
+            utxos: Array(vec![Utxo {
+                txid: prevout.txid,
+                outnum: prevout.vout,
+                amount: 50_250,
+                keyindex: 1,
+                is_p2sh: false,
+                script: Octets(vec![]),
+                close_info: None,
+                is_in_coinbase: false,
+            }]),
+            psbt: WithSize(StreamedPSBT::new(psbt)),
+        };
+        // The fee fits the allowance, but VLS requires a version-two transaction.
+        let mut unsupported = psbt.clone();
+        unsupported.unsigned_tx.version = Version::ONE;
+        let rejected = signer
+            .process_request(HsmRequest {
+                raw: withdrawal(unsupported).as_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rejected, crate::signer::Error::Other(_)),
+            "{rejected}"
+        );
+        assert_eq!(
+            signer
+                .handler()
+                .unwrap()
+                .node()
+                .get_state()
+                .fee_velocity_control
+                .velocity(),
+            0
+        );
+        let withdrawal = withdrawal(psbt.clone());
+        let reply = signer
+            .process_request(HsmRequest {
+                raw: withdrawal.as_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (restarted, _) = limited_signer();
+        restarted
+            .process_request(HsmRequest {
+                raw: GetHeartbeat {}.as_vec(),
+                signer_state: reply.signer_state,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let node = restarted.handler().unwrap().node().clone();
+        assert_eq!(node.get_state().fee_velocity_control.velocity(), 250_000);
+        let peer_id = PubKey(node.get_id().serialize());
+        let messages = [
+            Message::SignWithdrawal(withdrawal),
+            Message::SignHtlcTxMingle(SignHtlcTxMingle {
+                peer_id: peer_id.clone(),
+                dbid: 1,
+                utxos: Array(vec![]),
+                psbt: WithSize(StreamedPSBT::new(psbt.clone())),
+            }),
+            Message::SignAnchorspend(SignAnchorspend {
+                peer_id,
+                dbid: 1,
+                utxos: Array(vec![]),
+                psbt: WithSize(StreamedPSBT::new(psbt)),
+            }),
+        ];
+        for message in &messages {
+            assert!(stage_wallet_fee(message, &node)
+                .unwrap_err()
+                .to_string()
+                .contains("cumulative"));
+        }
     }
 
     #[tokio::test]

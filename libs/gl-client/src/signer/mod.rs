@@ -44,7 +44,7 @@ use tonic::{Code, Request};
 use vls_protocol::msgs::SignSpliceTx;
 use vls_protocol::msgs::{DeBolt, HsmdInitReplyV4, SerBolt};
 use vls_protocol::serde_bolt::Octets;
-use vls_protocol_signer::approver::{Approve, MemoApprover};
+use vls_protocol_signer::approver::{Approve, MemoApprover, NegativeApprover};
 use vls_protocol_signer::handler;
 use vls_protocol_signer::handler::Handler;
 
@@ -151,6 +151,9 @@ pub struct Signer {
 
     network: Network,
     state: Arc<Mutex<crate::persist::State>>,
+    // Cloned signers share the same persister. Serialize merge, validation and
+    // persistence so two requests cannot spend the same remaining allowance.
+    request_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "backup")]
     backup_runtime: Arc<Mutex<backup::BackupRuntime>>,
 }
@@ -375,6 +378,7 @@ impl Signer {
             init,
             network,
             state: persister.state(),
+            request_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(feature = "backup")]
             backup_runtime: Arc::new(Mutex::new(
                 backup_config
@@ -384,41 +388,69 @@ impl Signer {
         })
     }
 
-    fn init_handler(&self) -> Result<handler::InitHandler, anyhow::Error> {
-        let h = handler::HandlerBuilder::new(
-            self.network,
-            0 as u64,
-            self.services.clone(),
-            self.secret,
-        )
-        .build()
-        .map_err(|e| anyhow!("building root_handler: {:?}", e))?;
+    fn init_handler(&self, approver: Arc<dyn Approve>) -> Result<handler::InitHandler> {
+        let nodes = self
+            .services
+            .persister
+            .get_nodes()
+            .map_err(|e| anyhow!("reading signer node: {e:?}"))?;
+        let [(id, mut entry)] = nodes
+            .try_into()
+            .map_err(|_| anyhow!("expected one persisted signer node"))?;
+        anyhow::ensure!(
+            id.serialize().as_slice() == self.id,
+            "persisted signer node ID mismatch"
+        );
 
-        Ok(h)
+        // VLS 1.0.0-rc.1 resets both controls in new_full and overwrites
+        // invoice payments in restore_node. Keep the persisted history while
+        // VLS rebuilds the incoming and outgoing HTLCs from channel state.
+        let payments = std::mem::take(&mut entry.state.payments);
+        let mut velocity = entry.state.velocity_control.clone();
+        let mut fees = entry.state.fee_velocity_control.clone();
+        let policy = self.services.validator_factory.policy(self.network);
+        let now = self.services.clock.now().as_secs();
+        for (control, spec) in [
+            (&mut velocity, policy.global_velocity_control()),
+            (&mut fees, policy.fee_velocity_control()),
+        ] {
+            control.update_spec(&spec);
+            // A signer taking over may have an earlier clock. Keep all the
+            // buckets and resume counting from its current interval.
+            control.start_sec = control
+                .start_sec
+                .min(now - now % u64::from(control.bucket_interval));
+        }
+        let node = Node::restore_node(&id, entry, &self.secret, self.services.clone())
+            .map_err(|e| anyhow!("restoring signer node: {e}"))?;
+        {
+            let mut state = node.get_state();
+            state.velocity_control = velocity;
+            state.fee_velocity_control = fees;
+            for (hash, payment) in payments {
+                let restored = state
+                    .payments
+                    .entry(hash)
+                    .or_insert_with(lightning_signer::node::RoutedPayment::new);
+                restored.preimage = payment.preimage;
+            }
+        }
+        Ok(handler::InitHandler::new(
+            0,
+            node,
+            approver,
+            vls_protocol::msgs::DEFAULT_MAX_PROTOCOL_VERSION,
+        ))
     }
 
     fn handler(&self) -> Result<handler::RootHandler, anyhow::Error> {
-        let mut h = self.init_handler()?;
-        h.handle(Signer::initreq())
-            .map_err(|e| anyhow!("Failed to handle hsmd_init message: {:?}", e))?;
-        Ok(h.into())
+        self.handler_with_approver(Arc::new(NegativeApprover()))
     }
 
-    fn handler_with_approver(
-        &self,
-        approver: Arc<dyn Approve>,
-    ) -> Result<handler::RootHandler, Error> {
-        let mut h = handler::HandlerBuilder::new(
-            self.network,
-            0 as u64,
-            self.services.clone(),
-            self.secret,
-        )
-        .approver(approver)
-        .build()
-        .map_err(|e| crate::signer::Error::Other(anyhow!("Could not create handler: {:?}", e)))?;
+    fn handler_with_approver(&self, approver: Arc<dyn Approve>) -> Result<handler::RootHandler> {
+        let mut h = self.init_handler(approver)?;
         h.handle(Signer::initreq())
-            .map_err(|e| Error::Other(anyhow!("Failed to handle hsmd_init message: {:?}", e)))?;
+            .map_err(|e| anyhow!("Failed to handle hsmd_init message: {e:?}"))?;
         Ok(h.into())
     }
 
@@ -730,56 +762,58 @@ impl Signer {
                     return Ok(());
                 }
             };
-            let request_id = req.request_id;
             let hex_req = hex::encode(&req.raw);
-            let signer_state = req.signer_state.clone();
             trace!("Received request {}", hex_req);
 
-            match self.process_request(req.clone()).await {
+            let mut reports = Vec::new();
+            let response = match self.process_request_with_reports(&req, &mut reports).await {
                 Ok(response) => {
                     trace!("Sending response {}", hex::encode(&response.raw));
-                    client
-                        .respond_hsm_request(response)
-                        .await
-                        .map_err(|e| Error::NodeDisconnect(e))?;
+                    response
                 }
                 Err(e) => {
-                    let rejection = crate::pb::scheduler::SignerRejection {
-                        msg: format!("Error in run_once loop: {:?}", e),
-                        request: Some(req.clone()),
-                        git_version: GITHASH.to_string(),
-                        node_id: self.node_id(),
-                    };
-                    let response = match &e {
+                    reports.push(format!("Error in run_once loop: {e:?}"));
+                    warn!(
+                        "Rejected request {} with error: {}. State: {:?}",
+                        hex_req, e, req.signer_state,
+                    );
+                    match e {
                         Error::PreapprovalDeclined { reply, .. } => HsmResponse {
-                            raw: reply.clone(),
-                            request_id,
+                            raw: reply,
+                            request_id: req.request_id,
                             ..Default::default()
                         },
                         _ => HsmResponse {
-                            request_id,
+                            request_id: req.request_id,
                             error: format!("{e:?}"),
                             ..Default::default()
                         },
-                    };
-                    client
-                        .respond_hsm_request(response)
-                        .await
-                        .map_err(|e| Error::NodeDisconnect(e))?;
-                    // CLN has its reply before reporting can wait on the scheduler.
-                    tokio::spawn(async move {
+                    }
+                }
+            };
+
+            let sent = client.respond_hsm_request(response).await;
+            // A slow scheduler must not delay the HSM reply or hold the signer lock.
+            // Keep the diagnostics even if the node disconnected during the reply.
+            if !reports.is_empty() {
+                let node_id = self.node_id();
+                tokio::spawn(async move {
+                    for msg in reports {
+                        let rejection = crate::pb::scheduler::SignerRejection {
+                            msg,
+                            request: Some(req.clone()),
+                            git_version: GITHASH.to_string(),
+                            node_id: node_id.clone(),
+                        };
                         let _ = tokio::time::timeout(
                             Duration::from_secs(30),
                             report::Reporter::report(rejection),
                         )
                         .await;
-                    });
-                    warn!(
-                        "Rejected request {} with error: {}. State: {:?}",
-                        hex_req, e, signer_state,
-                    )
-                }
-            };
+                    }
+                });
+            }
+            sent.map_err(Error::NodeDisconnect)?;
         }
     }
 
@@ -803,7 +837,11 @@ impl Signer {
         Ok(())
     }
 
-    async fn process_request(&self, req: HsmRequest) -> Result<HsmResponse, Error> {
+    async fn process_request_with_reports(
+        &self,
+        req: &HsmRequest,
+        reports: &mut Vec<String>,
+    ) -> Result<HsmResponse, Error> {
         use vls_protocol::msgs::{Message, PreapproveInvoiceReply, PreapproveKeysendReply};
         let msg = vls_protocol::msgs::from_vec(req.raw.clone()).map_err(Error::Protocol)?;
         let decline = match &msg {
@@ -816,7 +854,7 @@ impl Signer {
             _ => None,
         };
         let result = self
-            .process_request_inner(req, msg, decline.is_some())
+            .process_request_inner(req, msg, decline.is_some(), reports)
             .await;
         match (result, decline) {
             (Err(cause), Some(reply)) => Err(Error::PreapprovalDeclined {
@@ -829,16 +867,16 @@ impl Signer {
 
     async fn process_request_inner(
         &self,
-        req: HsmRequest,
+        req: &HsmRequest,
         msg: vls_protocol::msgs::Message,
         preapproval: bool,
+        reports: &mut Vec<String>,
     ) -> Result<HsmResponse, Error> {
         debug!("Processing request {:?}", req);
-        let req = req;
 
         let signature_usage = self.inspect_incoming_state_signatures(&req.signer_state)?;
         if signature_usage.is_used() {
-            self.report_state_signature_override_usage(&req, &signature_usage)
+            self.report_state_signature_override_usage(req, &signature_usage)
                 .await;
         }
 
@@ -853,6 +891,7 @@ impl Signer {
         #[cfg(feature = "backup")]
         let pre_backup_state;
 
+        let _request_guard = self.request_lock.lock().await;
         let prestate_log = {
             debug!("Updating local signer state with state from node");
             let mut state = self.state.lock().map_err(|e| {
@@ -911,13 +950,7 @@ impl Signer {
             if preapproval {
                 warn!("Preapproval context did not resolve: {e}");
             } else {
-                report::Reporter::report(crate::pb::scheduler::SignerRejection {
-                    msg: e.to_string(),
-                    request: Some(req.clone()),
-                    git_version: GITHASH.to_string(),
-                    node_id: self.node_id(),
-                })
-                .await;
+                reports.push(e.to_string());
             }
             #[cfg(not(feature = "permissive"))]
             return Err(e);
@@ -964,22 +997,13 @@ impl Signer {
             vls_protocol_signer::approver::NegativeApprover(),
         )));
         approver.approve(approvals);
-        let root_handler = self.handler_with_approver(approver)?;
+        let root_handler = self.handler_with_approver(approver).map_err(Error::Other)?;
 
         fee_budget::check_payment_preapproval(&msg, &ctxrequests, self.fee_budget_limits)
             .map_err(Error::FeeBudget)?;
 
         log::trace!("Updating state from context");
-        for request in &ctxrequests {
-            if let Err(e) = record_invoice(
-                request,
-                &root_handler.node(),
-                self.services.persister.as_ref(),
-                self.services.clock.now().as_secs(),
-            ) {
-                warn!("Skipping payment context: {e:#}");
-            }
-        }
+        record_payment_context(&msg, &ctxrequests, root_handler.node()).map_err(Error::Other)?;
         log::trace!("State updated");
 
         // Do not put this inside authenticate_request's permissive fallback
@@ -992,7 +1016,8 @@ impl Signer {
         )
         .map_err(Error::FeeBudget)?;
 
-        // Match over root and client handler.
+        let wallet_fee =
+            fee_budget::stage_wallet_fee(&msg, root_handler.node()).map_err(Error::FeeBudget)?;
         let response = match req.context.clone() {
             Some(HsmRequestContext { dbid: 0, .. }) | None => {
                 // This is the main daemon talking to us.
@@ -1019,16 +1044,20 @@ impl Signer {
                 return Err(Error::Other(anyhow!("preapproving payment: {e:?}")));
             }
             Err(e) => {
-                report::Reporter::report(crate::pb::scheduler::SignerRejection {
-                    msg: format!("{:?}", e),
-                    request: Some(req.clone()),
-                    git_version: GITHASH.to_string(),
-                    node_id: self.node_id(),
-                })
-                .await;
+                reports.push(format!("{e:?}"));
                 return Err(Error::Other(anyhow!("processing request: {e:?}")));
             }
         };
+
+        if let Some(fees) = wallet_fee {
+            let node = root_handler.node();
+            let mut state = node.get_state();
+            state.fee_velocity_control = fees;
+            self.services
+                .persister
+                .update_node(&node.get_id(), &state)
+                .map_err(|e| Error::Other(anyhow!("persisting wallet fee: {e:?}")))?;
+        }
 
         #[cfg(feature = "backup")]
         let post_backup_state;
@@ -1101,7 +1130,7 @@ impl Signer {
     /// background sync runs, we need to stash them at the `scheduler`
     /// so we can start without a signer present.
     pub fn get_startup_messages(&self) -> Vec<StartupMessage> {
-        let mut init_handler = self.init_handler().unwrap();
+        let mut init_handler = self.init_handler(Arc::new(NegativeApprover())).unwrap();
 
         let init = StartupMessage {
             request: Signer::initreq().inner().as_vec(),
@@ -1179,7 +1208,7 @@ impl Signer {
     }
 
     pub fn legacy_bip32_ext_key(&self) -> Vec<u8> {
-        let mut handler = match self.init_handler() {
+        let mut handler = match self.init_handler(Arc::new(NegativeApprover())) {
             Ok(h) => h,
             Err(e) => {
                 error!("Failed to retrieve handler for legacy bip32 key: {:?}", e);
@@ -1656,22 +1685,13 @@ fn validate_rune_bytes(rune: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn record_invoice(
-    request: &model::Request,
-    node: &Node,
-    persister: &dyn lightning_signer::persist::Persist,
-    now_secs: u64,
-) -> Result<()> {
-    use lightning_signer::invoice::InvoiceAttributes;
-
-    let (invoice_text, requested_amount_msat) = match request {
+fn payment_invoice(request: &model::Request) -> Option<(&str, Option<u64>)> {
+    Some(match request {
         model::Request::Pay(r) => (r.bolt11.as_str(), r.amount_msat.as_ref().map(|a| a.msat)),
         model::Request::Xpay(r) => (r.invstring.as_str(), r.amount_msat.as_ref().map(|a| a.msat)),
         model::Request::TrampolinePay(r) => (r.bolt11.as_str(), Some(r.amount_msat)),
         model::Request::SendPay(r) => {
-            let Some(invoice) = r.bolt11.as_deref() else {
-                return Ok(());
-            };
+            let invoice = r.bolt11.as_deref()?;
             let amount = match (&r.amount_msat, r.partid) {
                 (Some(amount), _) => Some(amount),
                 // CLN defaults single-part payments to the final hop's amount.
@@ -1680,9 +1700,45 @@ fn record_invoice(
             };
             (invoice, amount.map(|a| a.msat))
         }
-        _ => return Ok(()),
-    };
+        _ => return None,
+    })
+}
 
+fn record_payment_context(
+    message: &vls_protocol::msgs::Message,
+    requests: &[model::Request],
+    node: &Node,
+) -> Result<()> {
+    let persister = node.get_persister();
+    let now = node.get_clock().now().as_secs();
+    for request in requests {
+        if let Err(e) = record_invoice(request, node, persister.as_ref(), now) {
+            // A failure for the invoice being preapproved must reach CLN.
+            // Other pending RPCs can accompany any HSM request.
+            if let vls_protocol::msgs::Message::PreapproveInvoice(m) = message {
+                if payment_invoice(request)
+                    .is_some_and(|(invoice, _)| auth::same_invoice(&m.invstring.0, invoice))
+                {
+                    return Err(e);
+                }
+            }
+            warn!("Skipping payment context: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn record_invoice(
+    request: &model::Request,
+    node: &Node,
+    persister: &dyn lightning_signer::persist::Persist,
+    now_secs: u64,
+) -> Result<()> {
+    use lightning_signer::invoice::InvoiceAttributes;
+
+    let Some((invoice_text, requested_amount_msat)) = payment_invoice(request) else {
+        return Ok(());
+    };
     let invoice = auth::parse_invoice(invoice_text)?;
     let payment_hash = invoice.payment_hash();
     let invoice_amount_msat = invoice.amount_milli_satoshis();
@@ -1694,7 +1750,9 @@ fn record_invoice(
             anyhow::bail!("different invoice for an already approved payment hash");
         }
         if approved.amount_msat != 0 {
-            if !amountless || requested_amount_msat == Some(approved.amount_msat) {
+            if !amountless
+                || requested_amount_msat.is_none_or(|amount| amount == approved.amount_msat)
+            {
                 return Ok(()); // Keep the existing approval without checking expiry again.
             }
             ensure_amount_can_change(node, &payment_hash)?;
@@ -1817,6 +1875,12 @@ mod tests {
     use crate::pb;
     use serde_json::json;
     use vls_protocol::msgs::SerBolt;
+
+    impl Signer {
+        pub(super) async fn process_request(&self, req: HsmRequest) -> Result<HsmResponse, Error> {
+            self.process_request_with_reports(&req, &mut Vec::new()).await
+        }
+    }
 
     fn test_override_config(note: Option<&str>) -> StateSignatureOverrideConfig {
         StateSignatureOverrideConfig {
