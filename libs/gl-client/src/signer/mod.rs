@@ -2119,12 +2119,15 @@ mod tests {
         let mut request = vec![0];
         request.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         request.extend_from_slice(&payload);
-        let signature = key.sign(&rng, &request).unwrap().as_ref().to_vec();
+        let uri = "/greenlight.Node/Configure".to_string();
+        // Request-context signatures cover the URI and timestamp too.
+        let payload = crate::request_context::payload(&uri, &request, 0);
+        let signature = key.sign(&rng, &payload).unwrap().as_ref().to_vec();
         let restriction = format!("pubkey={}", hex::encode(&pubkey));
         let rune = signer.create_rune(None, vec![vec![&restriction]]).unwrap();
         pb::PendingRequest {
             request,
-            uri: "/greenlight.Node/Configure".to_string(),
+            uri,
             pubkey,
             signature,
             rune: general_purpose::URL_SAFE.decode(rune).unwrap(),
