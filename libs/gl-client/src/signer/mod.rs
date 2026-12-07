@@ -762,56 +762,58 @@ impl Signer {
                     return Ok(());
                 }
             };
-            let request_id = req.request_id;
             let hex_req = hex::encode(&req.raw);
-            let signer_state = req.signer_state.clone();
             trace!("Received request {}", hex_req);
 
-            match self.process_request(req.clone()).await {
+            let mut reports = Vec::new();
+            let response = match self.process_request_with_reports(&req, &mut reports).await {
                 Ok(response) => {
                     trace!("Sending response {}", hex::encode(&response.raw));
-                    client
-                        .respond_hsm_request(response)
-                        .await
-                        .map_err(|e| Error::NodeDisconnect(e))?;
+                    response
                 }
                 Err(e) => {
-                    let rejection = crate::pb::scheduler::SignerRejection {
-                        msg: format!("Error in run_once loop: {:?}", e),
-                        request: Some(req.clone()),
-                        git_version: GITHASH.to_string(),
-                        node_id: self.node_id(),
-                    };
-                    let response = match &e {
+                    reports.push(format!("Error in run_once loop: {e:?}"));
+                    warn!(
+                        "Rejected request {} with error: {}. State: {:?}",
+                        hex_req, e, req.signer_state,
+                    );
+                    match e {
                         Error::PreapprovalDeclined { reply, .. } => HsmResponse {
-                            raw: reply.clone(),
-                            request_id,
+                            raw: reply,
+                            request_id: req.request_id,
                             ..Default::default()
                         },
                         _ => HsmResponse {
-                            request_id,
+                            request_id: req.request_id,
                             error: format!("{e:?}"),
                             ..Default::default()
                         },
-                    };
-                    client
-                        .respond_hsm_request(response)
-                        .await
-                        .map_err(|e| Error::NodeDisconnect(e))?;
-                    // CLN has its reply before reporting can wait on the scheduler.
-                    tokio::spawn(async move {
+                    }
+                }
+            };
+
+            let sent = client.respond_hsm_request(response).await;
+            // A slow scheduler must not delay the HSM reply or hold the signer lock.
+            // Keep the diagnostics even if the node disconnected during the reply.
+            if !reports.is_empty() {
+                let node_id = self.node_id();
+                tokio::spawn(async move {
+                    for msg in reports {
+                        let rejection = crate::pb::scheduler::SignerRejection {
+                            msg,
+                            request: Some(req.clone()),
+                            git_version: GITHASH.to_string(),
+                            node_id: node_id.clone(),
+                        };
                         let _ = tokio::time::timeout(
                             Duration::from_secs(30),
                             report::Reporter::report(rejection),
                         )
                         .await;
-                    });
-                    warn!(
-                        "Rejected request {} with error: {}. State: {:?}",
-                        hex_req, e, signer_state,
-                    )
-                }
-            };
+                    }
+                });
+            }
+            sent.map_err(Error::NodeDisconnect)?;
         }
     }
 
@@ -835,7 +837,11 @@ impl Signer {
         Ok(())
     }
 
-    async fn process_request(&self, req: HsmRequest) -> Result<HsmResponse, Error> {
+    async fn process_request_with_reports(
+        &self,
+        req: &HsmRequest,
+        reports: &mut Vec<String>,
+    ) -> Result<HsmResponse, Error> {
         use vls_protocol::msgs::{Message, PreapproveInvoiceReply, PreapproveKeysendReply};
         let msg = vls_protocol::msgs::from_vec(req.raw.clone()).map_err(Error::Protocol)?;
         let decline = match &msg {
@@ -848,7 +854,7 @@ impl Signer {
             _ => None,
         };
         let result = self
-            .process_request_inner(req, msg, decline.is_some())
+            .process_request_inner(req, msg, decline.is_some(), reports)
             .await;
         match (result, decline) {
             (Err(cause), Some(reply)) => Err(Error::PreapprovalDeclined {
@@ -861,16 +867,16 @@ impl Signer {
 
     async fn process_request_inner(
         &self,
-        req: HsmRequest,
+        req: &HsmRequest,
         msg: vls_protocol::msgs::Message,
         preapproval: bool,
+        reports: &mut Vec<String>,
     ) -> Result<HsmResponse, Error> {
         debug!("Processing request {:?}", req);
-        let req = req;
 
         let signature_usage = self.inspect_incoming_state_signatures(&req.signer_state)?;
         if signature_usage.is_used() {
-            self.report_state_signature_override_usage(&req, &signature_usage)
+            self.report_state_signature_override_usage(req, &signature_usage)
                 .await;
         }
 
@@ -944,13 +950,7 @@ impl Signer {
             if preapproval {
                 warn!("Preapproval context did not resolve: {e}");
             } else {
-                report::Reporter::report(crate::pb::scheduler::SignerRejection {
-                    msg: e.to_string(),
-                    request: Some(req.clone()),
-                    git_version: GITHASH.to_string(),
-                    node_id: self.node_id(),
-                })
-                .await;
+                reports.push(e.to_string());
             }
             #[cfg(not(feature = "permissive"))]
             return Err(e);
@@ -1044,13 +1044,7 @@ impl Signer {
                 return Err(Error::Other(anyhow!("preapproving payment: {e:?}")));
             }
             Err(e) => {
-                report::Reporter::report(crate::pb::scheduler::SignerRejection {
-                    msg: format!("{:?}", e),
-                    request: Some(req.clone()),
-                    git_version: GITHASH.to_string(),
-                    node_id: self.node_id(),
-                })
-                .await;
+                reports.push(format!("{e:?}"));
                 return Err(Error::Other(anyhow!("processing request: {e:?}")));
             }
         };
@@ -1881,6 +1875,12 @@ mod tests {
     use crate::pb;
     use serde_json::json;
     use vls_protocol::msgs::SerBolt;
+
+    impl Signer {
+        pub(super) async fn process_request(&self, req: HsmRequest) -> Result<HsmResponse, Error> {
+            self.process_request_with_reports(&req, &mut Vec::new()).await
+        }
+    }
 
     fn test_override_config(note: Option<&str>) -> StateSignatureOverrideConfig {
         StateSignatureOverrideConfig {
