@@ -11,35 +11,79 @@
       - unknown_failure
       - stuck_or_timeout_failure
 
-build_ci_image:
+.ci_image_base:
   extends: .build_setup
   variables:
     DOCKER_DRIVER: overlay2
     DOCKER_HOST: tcp://localhost:2375
     DOCKER_TLS_CERTDIR: ""
     DOCKER_BUILDKIT: 1
+    CI_BUILD_IMAGE: docker:27-dind
+    CI_DIND_IMAGE: docker:27-dind
   image:
-    name: docker:24-dind
+    name: ${CI_BUILD_IMAGE}
   services:
-    - docker:24-dind
+    - ${CI_DIND_IMAGE}
+
+test_ci_image:
+  extends: .ci_image_base
   rules:
-    - if: $CI_COMMIT_BRANCH
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
       changes:
         paths:
           - docker/ci.Dockerfile
         compare_to: main
   script:
-    - docker pull ${CI_IMAGE}:latest || true
+    - export TARGET_IMAGE="${CI_PUSH_IMAGE:-$CI_IMAGE}"
     - export IMAGE_TAG=${CI_COMMIT_SHORT_SHA}-$(date +%Y%m%d)
     - cd docker
     - >
       docker build
       -f ci.Dockerfile
       --network=host
-      --build-arg BUILDKIT_INLINE_CACHE=1
-      --cache-from ${CI_IMAGE}:latest
-      -t ${CI_IMAGE}:${IMAGE_TAG}
-      -t ${CI_IMAGE}:latest
+      ${PYTHON_BASE_IMAGE:+--build-arg PYTHON_BASE_IMAGE=${PYTHON_BASE_IMAGE}}
+      -t ${TARGET_IMAGE}:${IMAGE_TAG}
       .
-    - docker push ${CI_IMAGE}:${IMAGE_TAG}
-    - docker push ${CI_IMAGE}:latest
+
+build_ci_image:
+  extends: .ci_image_base
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: $CI_SERVER_URL
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes:
+        paths:
+          - docker/ci.Dockerfile
+  script:
+    - |
+      if [ -n "${GCP_WIF_PROVIDER:-}" ] && [ -n "${GCP_WIF_SERVICE_ACCOUNT:-}" ]; then
+        (
+          set +x
+          umask 077
+          printf '%s' "${GITLAB_OIDC_TOKEN}" > "${CI_PROJECT_DIR}/.ci_job_jwt_file"
+          gcloud iam workload-identity-pools create-cred-config "${GCP_WIF_PROVIDER}"             --service-account="${GCP_WIF_SERVICE_ACCOUNT}"             --output-file="${CI_PROJECT_DIR}/.gcp_temp_cred.json"             --credential-source-file="${CI_PROJECT_DIR}/.ci_job_jwt_file"
+          gcloud auth login --cred-file="${CI_PROJECT_DIR}/.gcp_temp_cred.json" --update-adc
+          if [ -n "${CI_IMAGE_REGISTRY:-}" ]; then
+            gcloud auth configure-docker "${CI_IMAGE_REGISTRY}" --quiet
+          fi
+        )
+      fi
+    - export TARGET_IMAGE="${CI_PUSH_IMAGE:-$CI_IMAGE}"
+    - docker pull ${TARGET_IMAGE}:latest || true
+    - export IMAGE_TAG=${CI_COMMIT_SHORT_SHA}-$(date +%Y%m%d)
+    - cd docker
+    - >
+      docker build
+      -f ci.Dockerfile
+      --network=host
+      ${PYTHON_BASE_IMAGE:+--build-arg PYTHON_BASE_IMAGE=${PYTHON_BASE_IMAGE}}
+      --build-arg BUILDKIT_INLINE_CACHE=1
+      --cache-from ${TARGET_IMAGE}:latest
+      -t ${TARGET_IMAGE}:${IMAGE_TAG}
+      -t ${TARGET_IMAGE}:latest
+      .
+    - docker push ${TARGET_IMAGE}:${IMAGE_TAG}
+    - docker push ${TARGET_IMAGE}:latest
+  after_script:
+    - rm -f "${CI_PROJECT_DIR}/.gcp_temp_cred.json" "${CI_PROJECT_DIR}/.ci_job_jwt_file"

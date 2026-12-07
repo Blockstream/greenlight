@@ -1,4 +1,5 @@
-FROM python:3.9-bullseye
+ARG PYTHON_BASE_IMAGE=python:3.9-bullseye
+FROM ${PYTHON_BASE_IMAGE}
 
 SHELL ["/bin/bash", "-c"]
 
