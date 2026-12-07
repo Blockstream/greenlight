@@ -132,13 +132,15 @@ pub struct SignerConfig {
     pub backup: Option<SignerBackupConfig>,
 }
 
+/// Incoming state entries that failed the signature check for the current
+/// mode: dropped, or kept and reported when the override is enabled.
 #[derive(Debug, Default)]
-struct OverrideSignatureUsage {
+struct SignatureFailures {
     missing_keys: Vec<String>,
     invalid_keys: Vec<String>,
 }
 
-impl OverrideSignatureUsage {
+impl SignatureFailures {
     fn is_used(&self) -> bool {
         !self.missing_keys.is_empty() || !self.invalid_keys.is_empty()
     }
@@ -611,49 +613,48 @@ impl Signer {
         }
     }
 
-    fn inspect_incoming_state_signatures(
+    /// Split incoming state entries into those to merge and those that
+    /// failed the signature check.
+    ///
+    /// An entry fails when its signature is invalid, or when it is unsigned
+    /// in Hard mode. Failed entries are dropped and treated as absent, so
+    /// they are never merged and never re-signed. The rest of the state is
+    /// still used: one bad entry must not lock the signer out of the entries
+    /// it can verify. With the override enabled, failed entries are kept
+    /// and only reported.
+    fn filter_incoming_state_signatures(
         &self,
         mode: StateSignatureMode,
         entries: &[SignerStateEntry],
-    ) -> Result<OverrideSignatureUsage, Error> {
+    ) -> (Vec<SignerStateEntry>, SignatureFailures) {
+        let mut failures = SignatureFailures::default();
         if mode == StateSignatureMode::Off {
-            return Ok(OverrideSignatureUsage::default());
+            return (entries.to_vec(), failures);
         }
 
-        let mut usage = OverrideSignatureUsage::default();
-        let mut first_error: Option<anyhow::Error> = None;
-
+        let mut accepted = Vec::with_capacity(entries.len());
         for entry in entries.iter() {
-            if entry.key.starts_with(PEER_PREFIX) {
-                continue;
-            }
-            if entry.signature.is_empty() {
+            let failed = if entry.key.starts_with(PEER_PREFIX) {
+                false
+            } else if entry.signature.is_empty() {
                 if mode == StateSignatureMode::Hard {
-                    usage.missing_keys.push(entry.key.clone());
-                    if first_error.is_none() {
-                        first_error = Some(anyhow!("missing state signature for key {}", entry.key));
-                    }
+                    failures.missing_keys.push(entry.key.clone());
                 }
-                continue;
-            }
-
-            if let Err(e) = self.verify_state_entry_signature(entry) {
-                usage.invalid_keys.push(entry.key.clone());
-                if first_error.is_none() {
-                    first_error = Some(anyhow!("invalid state signature for key {}: {}", entry.key, e));
-                }
+                mode == StateSignatureMode::Hard
+            } else if let Err(e) = self.verify_state_entry_signature(entry) {
+                debug!("Invalid state signature for key {}: {}", entry.key, e);
+                failures.invalid_keys.push(entry.key.clone());
+                true
+            } else {
+                false
+            };
+            if !failed || self.state_signature_override_enabled {
+                accepted.push(entry.clone());
             }
         }
-
-        if usage.is_used() && !self.state_signature_override_enabled {
-            return Err(Error::Other(
-                first_error
-                    .unwrap_or_else(|| anyhow!("state signature verification failed unexpectedly")),
-            ));
-        }
-
-        Ok(usage)
+        (accepted, failures)
     }
+
 
     async fn report_state_signature_override_enabled(&self) {
         if !self.state_signature_override_enabled {
@@ -679,7 +680,7 @@ impl Signer {
         &self,
         mode: StateSignatureMode,
         req: &HsmRequest,
-        usage: &OverrideSignatureUsage,
+        usage: &SignatureFailures,
     ) {
         if !usage.is_used() || !self.state_signature_override_enabled {
             return;
@@ -944,18 +945,42 @@ impl Signer {
         debug!("Processing request {:?}", req);
 
         let mode = self.current_mode();
-        let signature_usage = self.inspect_incoming_state_signatures(mode, &req.signer_state)?;
-        if signature_usage.is_used() {
-            self.report_state_signature_override_usage(mode, req, &signature_usage)
-                .await;
+        // The node's full view, dropped entries included, so the response
+        // diff is computed against what the node actually holds.
+        let prestate_sketch = crate::persist::State::from_signer_request(&req.signer_state)
+            .map_err(|e| Error::Other(anyhow!("Failed to decode signer state: {e}")))?
+            .sketch();
+        let (accepted, failures) = self.filter_incoming_state_signatures(mode, &req.signer_state);
+        if failures.is_used() {
+            if self.state_signature_override_enabled {
+                self.report_state_signature_override_usage(mode, req, &failures)
+                    .await;
+            } else {
+                let message = report::build_state_signature_dropped_message(
+                    Self::state_signature_mode_label(mode),
+                    req.request_id as u64,
+                    &failures.missing_keys,
+                    &failures.invalid_keys,
+                );
+                warn!("{}", message);
+                reports.push(message);
+            }
         }
 
-        let incoming_state = crate::persist::State::from_signer_request(&req.signer_state)
+        let incoming_state = crate::persist::State::from_signer_request(&accepted)
             .map_err(|e| Error::Other(anyhow!("Failed to decode signer state: {e}")))?;
 
         // Reports are sent by the caller after the reply, outside any lock.
         let _request_guard = self.request_lock.lock().await;
-        self.process_request_inner(req, msg, preapproval, incoming_state, mode, reports)
+        self.process_request_inner(
+            req,
+            msg,
+            preapproval,
+            prestate_sketch,
+            incoming_state,
+            mode,
+            reports,
+        )
     }
 
     fn process_request_inner(
@@ -963,15 +988,14 @@ impl Signer {
         req: &HsmRequest,
         msg: vls_protocol::msgs::Message,
         preapproval: bool,
+        // The sketch of the incoming state (nodelet's view) lets us send
+        // back any entries the nodelet doesn't know about yet, including
+        // the initial VLS state created during Signer::new().
+        prestate_sketch: crate::persist::StateSketch,
         incoming_state: crate::persist::State,
         mode: StateSignatureMode,
         reports: &mut Vec<String>,
     ) -> Result<HsmResponse, Error> {
-        // Create sketch from incoming state (nodelet's view) so we can
-        // send back any entries the nodelet doesn't know about yet,
-        // including the initial VLS state created during Signer::new().
-        let prestate_sketch = incoming_state.sketch();
-
         #[cfg(feature = "backup")]
         let pre_backup_state;
 
@@ -2093,6 +2117,11 @@ mod tests {
         }
     }
 
+    fn committed_entry(signer: &Signer, key: &str) -> Option<SignerStateEntry> {
+        let committed: Vec<SignerStateEntry> = signer.state.lock().unwrap().clone().into();
+        committed.into_iter().find(|entry| entry.key == key)
+    }
+
     fn heartbeat_request(entries: Vec<SignerStateEntry>) -> HsmRequest {
         HsmRequest {
             request_id: 0,
@@ -2382,7 +2411,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soft_migration_rejects_subsequent_unsigned_additions_updates_and_tombstones() {
+    async fn soft_migration_drops_subsequent_unsigned_additions_updates_and_tombstones() {
         let signer = mk_signer(StateSignatureMode::Soft);
         let migrated = signer
             .process_request(heartbeat_request(vec![mk_state_entry(
@@ -2400,21 +2429,18 @@ mod tests {
             .unwrap();
         signer.verify_state_entry_signature(repaired).unwrap();
 
-        let before = serde_json::to_value(&*signer.state.lock().unwrap()).unwrap();
+        let before = committed_entry(&signer, "state/test").unwrap();
         for entry in [
             mk_state_entry("allowlists/injected", 0, json!([])),
             mk_state_entry("state/test", 2, json!(2)),
             mk_state_entry("state/test", u64::MAX, serde_json::Value::Null),
         ] {
-            let err = signer
+            signer
                 .process_request(heartbeat_request(vec![entry]))
                 .await
-                .unwrap_err();
-            assert!(err.to_string().contains("missing state signature"));
-            assert_eq!(
-                serde_json::to_value(&*signer.state.lock().unwrap()).unwrap(),
-                before
-            );
+                .unwrap();
+            assert!(committed_entry(&signer, "allowlists/injected").is_none());
+            assert_eq!(committed_entry(&signer, "state/test").unwrap(), before);
         }
         // Signed echoes of the migration result are accepted after the switch.
         signer
@@ -2440,10 +2466,16 @@ mod tests {
         let first = spawn("state/a");
         let second = spawn("state/b");
         let (a, b) = tokio::join!(first, second);
-        assert_eq!(
-            usize::from(a.unwrap().is_ok()) + usize::from(b.unwrap().is_ok()),
-            1
-        );
+        // The clone that loses the race is already in Hard mode, so its
+        // unsigned entry is dropped: only one of them migrates.
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+        let migrated = ["state/a", "state/b"]
+            .into_iter()
+            .filter_map(|key| committed_entry(&signer, key))
+            .collect::<Vec<_>>();
+        assert_eq!(migrated.len(), 1);
+        signer.verify_state_entry_signature(&migrated[0]).unwrap();
     }
 
     #[tokio::test]
@@ -2473,28 +2505,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_or_invalid_snapshots_do_not_consume_soft_migration() {
+    async fn malformed_snapshots_do_not_consume_soft_migration() {
         let signer = mk_signer(StateSignatureMode::Soft);
         let mut malformed = mk_state_entry("state/test", 1, json!(1));
         malformed.value = b"{".to_vec();
-        let mut invalid = mk_state_entry("state/test", 1, json!(1));
-        invalid.signature = vec![1; COMPACT_SIGNATURE_LEN];
         let before = serde_json::to_value(&*signer.state.lock().unwrap()).unwrap();
-        for entry in [malformed, invalid] {
-            assert!(signer
-                .process_request(heartbeat_request(vec![entry]))
-                .await
-                .is_err());
-            assert_eq!(
-                serde_json::to_value(&*signer.state.lock().unwrap()).unwrap(),
-                before
-            );
-            assert_eq!(signer.current_mode(), StateSignatureMode::Soft);
-        }
+        assert!(signer
+            .process_request(heartbeat_request(vec![malformed]))
+            .await
+            .is_err());
+        assert_eq!(
+            serde_json::to_value(&*signer.state.lock().unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(signer.current_mode(), StateSignatureMode::Soft);
         signer
             .process_request(heartbeat_request(vec![]))
             .await
             .unwrap();
+    }
+
+    /// Soft migration signs legacy unsigned entries but never an entry
+    /// carrying a bad signature: that one is dropped, the rest migrates.
+    #[tokio::test]
+    async fn soft_migration_drops_invalid_entries_and_migrates_the_rest() {
+        let signer = mk_signer(StateSignatureMode::Soft);
+        let legacy = mk_state_entry("state/legacy", 1, json!(1));
+        let mut invalid = mk_state_entry("state/invalid", 1, json!(1));
+        invalid.signature = vec![1; COMPACT_SIGNATURE_LEN];
+        let response = signer
+            .process_request(heartbeat_request(vec![legacy, invalid]))
+            .await
+            .unwrap();
+        assert_eq!(signer.current_mode(), StateSignatureMode::Hard);
+        let migrated = committed_entry(&signer, "state/legacy").unwrap();
+        signer.verify_state_entry_signature(&migrated).unwrap();
+        assert!(committed_entry(&signer, "state/invalid").is_none());
+        assert!(response.signer_state.iter().all(|e| e.key != "state/invalid"));
     }
 
     #[tokio::test]
@@ -2531,15 +2578,16 @@ mod tests {
             store.save(&key, bytes).unwrap();
             drop(signer);
             let restarted = signer_with_device_storage(store, 0, Network::Bitcoin).unwrap();
-            let err = restarted
+            assert_eq!(restarted.current_mode(), StateSignatureMode::Hard);
+            restarted
                 .process_request(heartbeat_request(vec![mk_state_entry(
                     "state/injected",
                     0,
                     json!(1),
                 )]))
                 .await
-                .unwrap_err();
-            assert!(err.to_string().contains("missing state signature"));
+                .unwrap();
+            assert!(committed_entry(&restarted, "state/injected").is_none());
         }
     }
 
@@ -2597,15 +2645,15 @@ mod tests {
             .process_request(heartbeat_request(vec![]))
             .await
             .unwrap();
-        let err = signer
+        signer
             .process_request(heartbeat_request(vec![mk_state_entry(
                 "state/injected",
                 0,
                 json!(1),
             )]))
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("missing state signature"));
+            .unwrap();
+        assert!(committed_entry(&signer, "state/injected").is_none());
         let restarted = signer_with_device_storage(store, 0, Network::Bitcoin).unwrap();
         assert_eq!(restarted.current_mode(), StateSignatureMode::Hard);
     }
@@ -2774,11 +2822,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_soft_mode_rejects_invalid_signature() {
+    async fn test_soft_mode_drops_invalid_signature() {
         let signer = mk_signer(StateSignatureMode::Soft);
         let mut entry = mk_state_entry("state/test", 1, json!({"v": 1}));
         entry.signature = vec![1u8; COMPACT_SIGNATURE_LEN];
-        let err = signer
+        let response = signer
             .process_request(HsmRequest {
                 request_id: 0,
                 context: None,
@@ -2787,15 +2835,15 @@ mod tests {
                 requests: vec![],
             })
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("invalid state signature"));
+            .unwrap();
+        assert!(committed_entry(&signer, "state/test").is_none());
+        assert!(response.signer_state.iter().all(|e| e.key != "state/test"));
     }
 
     #[tokio::test]
-    async fn test_hard_mode_rejects_missing_signature() {
+    async fn test_hard_mode_drops_missing_signature() {
         let signer = mk_signer(StateSignatureMode::Hard);
-        let err = signer
+        let response = signer
             .process_request(HsmRequest {
                 request_id: 0,
                 context: None,
@@ -2804,17 +2852,17 @@ mod tests {
                 requests: vec![],
             })
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("missing state signature"));
+            .unwrap();
+        assert!(committed_entry(&signer, "state/test").is_none());
+        assert!(response.signer_state.iter().all(|e| e.key != "state/test"));
     }
 
     #[tokio::test]
-    async fn test_hard_mode_rejects_invalid_signature() {
+    async fn test_hard_mode_drops_invalid_signature() {
         let signer = mk_signer(StateSignatureMode::Hard);
         let mut entry = mk_state_entry("state/test", 1, json!({"v": 1}));
         entry.signature = vec![2u8; COMPACT_SIGNATURE_LEN];
-        let err = signer
+        let response = signer
             .process_request(HsmRequest {
                 request_id: 0,
                 context: None,
@@ -2823,9 +2871,61 @@ mod tests {
                 requests: vec![],
             })
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("invalid state signature"));
+            .unwrap();
+        assert!(committed_entry(&signer, "state/test").is_none());
+        assert!(response.signer_state.iter().all(|e| e.key != "state/test"));
+    }
+
+    /// One bad entry must not take the verifiable ones down with it.
+    #[tokio::test]
+    async fn hard_mode_merges_signed_entries_and_drops_the_rest() {
+        let signer = mk_signer(StateSignatureMode::Hard);
+        let mut signed = mk_state_entry("state/signed", 1, json!({"v": 1}));
+        signed.signature = signer
+            .sign_state_payload(&signed.key, signed.version, &signed.value)
+            .unwrap();
+        let unsigned = mk_state_entry("state/unsigned", 1, json!({"v": 2}));
+        let mut forged = mk_state_entry("state/forged", 1, json!({"v": 3}));
+        forged.signature = vec![7u8; COMPACT_SIGNATURE_LEN];
+
+        let response = signer
+            .process_request(heartbeat_request(vec![signed.clone(), unsigned, forged]))
+            .await
+            .unwrap();
+
+        let merged = committed_entry(&signer, "state/signed").unwrap();
+        assert_eq!(merged.value, signed.value);
+        assert_eq!(merged.signature, signed.signature);
+        for key in ["state/unsigned", "state/forged"] {
+            assert!(committed_entry(&signer, key).is_none(), "{key} was merged");
+            // Never re-signed and handed back as trusted.
+            assert!(response.signer_state.iter().all(|e| e.key != key));
+        }
+    }
+
+    /// A dropped entry must not displace the signer's own trusted copy.
+    #[tokio::test]
+    async fn dropped_entries_leave_trusted_state_untouched() {
+        let signer = mk_signer(StateSignatureMode::Hard);
+        let mut trusted = mk_state_entry("state/test", 1, json!({"v": 1}));
+        trusted.signature = signer
+            .sign_state_payload(&trusted.key, trusted.version, &trusted.value)
+            .unwrap();
+        signer
+            .process_request(heartbeat_request(vec![trusted.clone()]))
+            .await
+            .unwrap();
+
+        let newer_unsigned = mk_state_entry("state/test", 2, json!({"v": 2}));
+        signer
+            .process_request(heartbeat_request(vec![newer_unsigned]))
+            .await
+            .unwrap();
+
+        let kept = committed_entry(&signer, "state/test").unwrap();
+        assert_eq!(kept.version, 1);
+        assert_eq!(kept.value, trusted.value);
+        assert_eq!(kept.signature, trusted.signature);
     }
 
     #[tokio::test]

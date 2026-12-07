@@ -16,6 +16,7 @@ use crate::pb;
 
 pub const STATE_SIGNATURE_OVERRIDE_ENABLED_PREFIX: &str = "STATE_SIGNATURE_OVERRIDE_ENABLED";
 pub const STATE_SIGNATURE_OVERRIDE_USED_PREFIX: &str = "STATE_SIGNATURE_OVERRIDE_USED";
+pub const STATE_SIGNATURE_DROPPED_PREFIX: &str = "STATE_SIGNATURE_DROPPED";
 const KEY_LOG_LIMIT: usize = 8;
 
 pub struct Reporter {}
@@ -96,12 +97,47 @@ pub fn build_state_signature_override_used_message(
     )
 }
 
+/// Incoming state entries the signer dropped because their signature was
+/// missing or invalid.
+pub fn build_state_signature_dropped_message(
+    mode: &str,
+    request_id: u64,
+    missing_keys: &[String],
+    invalid_keys: &[String],
+) -> String {
+    format!(
+        "{} mode={} request_id={} missing_count={} invalid_count={} missing_keys={} invalid_keys={}",
+        STATE_SIGNATURE_DROPPED_PREFIX,
+        mode,
+        request_id,
+        missing_keys.len(),
+        invalid_keys.len(),
+        summarize_keys(missing_keys),
+        summarize_keys(invalid_keys),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_state_signature_override_enabled_message, build_state_signature_override_used_message,
+        build_state_signature_dropped_message, build_state_signature_override_enabled_message,
+        build_state_signature_override_used_message, STATE_SIGNATURE_DROPPED_PREFIX,
         STATE_SIGNATURE_OVERRIDE_ENABLED_PREFIX, STATE_SIGNATURE_OVERRIDE_USED_PREFIX,
     };
+
+    #[test]
+    fn dropped_message_contains_required_fields() {
+        let missing = vec!["nodestates/a".to_string()];
+        let invalid = vec!["channels/b".to_string()];
+        let msg = build_state_signature_dropped_message("hard", 3, &missing, &invalid);
+        assert!(msg.starts_with(STATE_SIGNATURE_DROPPED_PREFIX));
+        assert!(msg.contains("mode=hard"));
+        assert!(msg.contains("request_id=3"));
+        assert!(msg.contains("missing_count=1"));
+        assert!(msg.contains("invalid_count=1"));
+        assert!(msg.contains("missing_keys=nodestates/a"));
+        assert!(msg.contains("invalid_keys=channels/b"));
+    }
 
     #[test]
     fn override_enabled_message_contains_required_fields() {
