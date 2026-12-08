@@ -199,15 +199,15 @@
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
                 <path d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/>
               </svg>
-              <a href="https://github.com/Blockstream/greenlight/commit/1db64a362f0b5abb09ed80d9988d6bdb1896cd20" target="_blank" title="Go to Commit">
-                1db64a3
+              <a href="https://github.com/Blockstream/greenlight/commit/a4673f3b114bc0671d54a2feb320ec1bb08222fd" target="_blank" title="Go to Commit">
+                a4673f3
               </a>
             </div>
             <div class="git-info-item" title="Last Updated">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
                 <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm7-3.25v2.992l2.028.812a.75.75 0 0 1-.557 1.392l-2.5-1A.751.751 0 0 1 7 8.25v-3.5a.75.75 0 0 1 1.5 0Z"/>
               </svg>
-              2026-12-02
+              2026-12-08
             </div>
           </div>
         </div>
@@ -1266,6 +1266,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#one-time-migration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One-time migration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#operator-assisted-override" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1710,6 +1721,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#one-time-migration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One-time migration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#operator-assisted-override" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1829,11 +1851,12 @@ what it knows about the node, for example the current state of each
 channel, which destinations the on-chain wallet may send to, and which
 invoices and preimages it has seen. This knowledge is the <em>signer
 state</em>.</p>
-<p>Greenlight signers are stateless by design. They do not own durable
-storage for the signer state, which is what allows a signer to run on
-a phone, in a short-lived process, or on several devices at once.
-Instead, the Greenlight node stores the signer state and attaches it to
-every request it sends to the signer.</p>
+<p>Greenlight signers do not keep a durable copy of the full signer state,
+which is what allows a signer to run on a phone, in a short-lived process,
+or on several devices at once. Instead, the Greenlight node stores the
+signer state and attaches it to every request it sends to the signer.
+A signer can keep a small amount of metadata in device-local storage,
+independently of the node.</p>
 <p>This creates a tension with the <a href="../security/">security model</a>: the
 signer protects funds against an attacker with access to the node
 infrastructure, yet that same infrastructure stores the state the
@@ -1853,7 +1876,7 @@ controls.</p>
 <tbody>
 <tr>
 <td><code>key</code></td>
-<td>The entry name, prefixed by its class: <code>nodes/</code>, <code>nodestates/</code>, <code>channels/</code>, <code>allowlists/</code>, <code>trackers/</code>, <code>peers/</code></td>
+<td>The entry name, prefixed by its class: <code>nodes/</code>, <code>nodestates/</code>, <code>channels/</code>, <code>allowlists/</code>, <code>trackers/</code></td>
 </tr>
 <tr>
 <td><code>version</code></td>
@@ -1869,6 +1892,9 @@ controls.</p>
 </tr>
 </tbody>
 </table>
+<p>The node also sends <code>peers/</code> entries as address hints for channel backup
+recovery. These are untrusted metadata. The signer keeps valid hints for
+backups and excludes them from state signatures.</p>
 <p>Deleting a key leaves a <em>tombstone</em> behind: the entry is kept with the
 highest possible version and an empty value, so that an older value of
 the key cannot be merged back in.</p>
@@ -1880,16 +1906,21 @@ exchanging only what changed:</p>
     carries a full snapshot of the state.</li>
 <li>Every following request carries only the entries that changed
     since the node last sent state to that signer.</li>
-<li>The signer merges incoming entries into its in-memory copy. New
-    keys are added, higher versions replace lower ones, lower versions
-    are ignored.</li>
-<li>The signer processes the request and returns the entries it
-    changed, signed.</li>
+<li>The signer merges incoming entries into a scratch copy of its state.
+    New keys are added, higher versions replace lower ones, lower
+    versions are ignored.</li>
+<li>The signer authorizes and processes the request against that copy.
+    Only after processing and state signing succeed does it commit the
+    copy and return the signed changes. A rejected request leaves the
+    live state unchanged, including changes made while processing it.</li>
 <li>The node merges and persists the returned entries <em>before</em> it
     hands the signer's response on. If the entries cannot be stored,
     the response is dropped, so the node never acts on a signature whose
     state was lost.</li>
 </ol>
+<p>Builds with the <code>permissive</code> feature report authorization failures but
+continue processing them. Requests that return an error still leave the
+live state unchanged.</p>
 <p>The node pipelines requests, so several can be in flight at once, each
 carrying the state as it was when the request was sent. The signer
 handles them one after the other, and its in-memory state is always at
@@ -1961,28 +1992,21 @@ secret, cannot produce valid signatures.</p>
 </tr>
 <tr>
 <td><code>soft</code></td>
-<td>Accepted, and signed on the way out</td>
+<td>Accepted for one successfully processed snapshot, and signed on the way out</td>
 <td>Refused</td>
-<td>Migrating nodes whose state predates state signatures</td>
+<td>One-time migration of nodes whose state predates state signatures</td>
 </tr>
 <tr>
 <td><code>hard</code></td>
 <td>Refused</td>
 <td>Refused</td>
-<td>Production, once all state is signed</td>
+<td>Production (default)</td>
 </tr>
 </tbody>
 </table>
-<p><code>soft</code> is the current default. In <code>soft</code> mode a signer signs unsigned
-entries it receives, which gradually migrates nodes created before
-state signing existed. Only <code>hard</code> mode guarantees that every entry the
-signer acts on was written by a signer of this node.</p>
-<div class="admonition note">
-<p class="admonition-title">Planned default</p>
-<p>The default will move from <code>soft</code> to <code>hard</code> once the fleet's state
-is fully signed. Applications embedding the signer should plan for
-running in <code>hard</code> mode.</p>
-</div>
+<p><code>hard</code> is the default. A signer never automatically falls back to
+<code>soft</code> when it encounters unsigned state. Only <code>hard</code> mode guarantees
+that every entry the signer acts on was written by a signer of this node.</p>
 <p>The mode is part of the signer configuration:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:2"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">Rust</label><label for="__tabbed_1_2">glcli</label></div>
 <div class="tabbed-content">
@@ -2005,6 +2029,77 @@ running in <code>hard</code> mode.</p>
 </code></pre></div>
 </div>
 </div>
+</div>
+<h4 id="one-time-migration">One-time migration</h4>
+<p>An application can explicitly select <code>soft</code> to migrate a legacy node.
+One successfully processed state snapshot can run in Soft mode. Missing
+signatures in that snapshot are accepted and repaired; invalid signatures
+are refused. After a successful migration, all subsequent requests use Hard, including after
+reconnecting. Clones of the signer share this transition.</p>
+<p>Soft mode requires a persistent <code>DeviceStorage</code> supplied through
+<code>SignerConfig::device_storage</code>. The signer saves a migration marker,
+scoped by node ID and network, after processing and signing succeed but
+<strong>before</strong> committing state or returning signatures. If that marker is
+already present, requesting Soft starts the
+signer in Hard with a warning. Applications can keep the same configuration
+across restarts without reopening the migration. A successfully processed
+empty snapshot also consumes the allowance.</p>
+<p><code>DeviceStorage</code> provides fallible <code>load</code> and <code>save</code> operations over opaque
+bytes; writes must replace values atomically and durably. Each purpose has
+its own key and encoding.
+Storage errors prevent the migration from publishing state or signatures.
+If writing the marker fails, the current signer switches to Hard because
+the failed write may still have persisted the marker.</p>
+<p>The optional <code>file-storage</code> feature provides <code>FileDeviceStorage</code> for Rust.
+Python and gl-sdk accept a persistent directory in the application's data
+directory; <code>glcli</code> uses <code>&lt;data-dir&gt;/device-state</code>.</p>
+<div class="tabbed-set tabbed-alternate" data-tabs="2:3"><input checked="checked" id="__tabbed_2_1" name="__tabbed_2" type="radio" /><input id="__tabbed_2_2" name="__tabbed_2" type="radio" /><input id="__tabbed_2_3" name="__tabbed_2" type="radio" /><div class="tabbed-labels"><label for="__tabbed_2_1">glcli</label><label for="__tabbed_2_2">Python</label><label for="__tabbed_2_3">gl-sdk (Python)</label></div>
+<div class="tabbed-content">
+<div class="tabbed-block">
+<div class="highlight"><pre><span></span><code>glcli<span class="w"> </span>signer<span class="w"> </span>run<span class="w"> </span>--state-signature-mode<span class="w"> </span>soft
+</code></pre></div>
+</div>
+<div class="tabbed-block">
+<div class="highlight"><pre><span></span><code><span class="n">signer</span> <span class="o">=</span> <span class="n">glclient</span><span class="o">.</span><span class="n">Signer</span><span class="p">(</span>
+    <span class="n">seed</span><span class="p">,</span> <span class="n">network</span><span class="p">,</span> <span class="n">creds</span><span class="p">,</span>
+    <span class="n">state_signature_mode</span><span class="o">=</span><span class="s2">"soft"</span><span class="p">,</span>
+    <span class="n">device_storage_path</span><span class="o">=</span><span class="s2">"/path/to/app/device-state"</span><span class="p">,</span>
+<span class="p">)</span>
+</code></pre></div>
+</div>
+<div class="tabbed-block">
+<div class="highlight"><pre><span></span><code><span class="n">migration</span> <span class="o">=</span> <span class="n">glsdk</span><span class="o">.</span><span class="n">SignerConfig</span><span class="p">(</span>
+    <span class="n">state_signature_mode</span><span class="o">=</span><span class="n">glsdk</span><span class="o">.</span><span class="n">StateSignatureMode</span><span class="o">.</span><span class="n">SOFT</span><span class="p">,</span>
+    <span class="n">device_storage_path</span><span class="o">=</span><span class="s2">"/path/to/app/device-state"</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">config</span> <span class="o">=</span> <span class="n">glsdk</span><span class="o">.</span><span class="n">Config</span><span class="p">()</span><span class="o">.</span><span class="n">with_signer_config</span><span class="p">(</span><span class="n">migration</span><span class="p">)</span>
+<span class="n">node</span> <span class="o">=</span> <span class="n">glsdk</span><span class="o">.</span><span class="n">NodeBuilder</span><span class="p">(</span><span class="n">config</span><span class="p">)</span><span class="o">.</span><span class="n">connect</span><span class="p">(</span><span class="n">credentials</span><span class="p">,</span> <span class="n">mnemonic</span><span class="p">)</span>
+</code></pre></div>
+<p>Standalone signers use <code>Signer.new_with_config(mnemonic, migration)</code>
+or <code>Signer.new_from_seed_with_config(seed, migration)</code>. Authenticating
+a signer preserves its migration configuration and storage.</p>
+</div>
+</div>
+</div>
+<p>After a successful migration, reusing the Soft configuration logs a
+warning and uses Hard mode. The Rust, Python and SDK constructors use
+Hard by default; Hard does not require a device store.</p>
+<p>The migration deliberately trusts the unsigned snapshot it migrates. If the
+process crashes or the connection drops after saving the marker but
+before the node persists the repaired state, the allowance stays
+consumed. Restarting with Soft uses Hard; it does not retry the migration.
+Contact Greenlight support for explicit recovery if the node still has
+unsigned state.
+Deleting device storage or restoring an older copy can reset this local
+guard. That limitation is accepted for now.</p>
+<div class="admonition note">
+<p class="admonition-title">Multi-device limitation</p>
+<p>The current solution does not coordinate migration across devices.
+Each device has its own marker, so consuming the Soft allowance on one
+device does not prevent another device from running Soft for the same
+node. We plan to address this with an external watermarking service
+that is not controlled by Blockstream. That service is outside the
+scope of the current implementation.</p>
 </div>
 <h4 id="operator-assisted-override">Operator-assisted override</h4>
 <p>For manual recovery, a signer can be started with an override that
@@ -2082,10 +2177,10 @@ backup, is safe: the anchor only ever records versions the node once
 had, so an older anchor is merely less protective. The anchor needs
 persistent storage, not secret storage.</p>
 <h4 id="storing-the-anchor">Storing the anchor</h4>
-<p><code>gl-client</code> itself does not access the filesystem, so that the signer
-can also run in environments without one, such as a hardware security
-module. It defines a storage interface for the anchor instead, and the
-higher-level libraries provide implementations:</p>
+<p>The core signer operates through a storage interface, so it can also run
+in environments without a filesystem, such as a hardware security module.
+The optional <code>file-storage</code> feature supplies a file backend shared by the
+higher-level libraries:</p>
 <table>
 <thead>
 <tr>
@@ -2096,7 +2191,7 @@ higher-level libraries provide implementations:</p>
 <tbody>
 <tr>
 <td><code>gl-client</code> (Rust)</td>
-<td>Storage interface only; bring your own implementation</td>
+<td>Storage interface, with an optional file backend</td>
 </tr>
 <tr>
 <td><code>gl-sdk</code></td>
