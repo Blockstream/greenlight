@@ -9,6 +9,7 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat._oid import NameOID
 from .identity import Identity
+from gltesting.exposure import Exposure
 
 
 logging.getLogger().setLevel(logging.DEBUG)
@@ -195,6 +196,7 @@ def gencert(idpath):
     profile = "leaf"
     mycsr = csr.copy()
     mycsr["CN"] = f"GL {idpath}"
+    mycsr["hosts"] = Exposure.from_env().cert_hosts
     print(mycsr)
     del mycsr["ca"]
 

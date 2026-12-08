@@ -84,8 +84,10 @@ pub fn parse_network(s: &str) -> Result<glsdk::Network> {
     match s {
         "bitcoin" => Ok(glsdk::Network::BITCOIN),
         "regtest" => Ok(glsdk::Network::REGTEST),
+        "signet" => Ok(glsdk::Network::SIGNET),
+        "testnet" => Ok(glsdk::Network::TESTNET),
         _ => Err(Error::Other(format!(
-            "unsupported network: {s} (expected bitcoin or regtest)"
+            "unsupported network: {s} (expected bitcoin, regtest, signet or testnet)"
         ))),
     }
 }

@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Condition
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Callable
 
 import purerpc
 import anyio
@@ -21,12 +21,14 @@ from glclient import greenlight_pb2 as greenlightpb
 from glclient import scheduler_pb2 as schedpb
 from pyln.client import LightningRpc
 from pyln.testing.utils import BitcoinD
+from purerpc.grpclib.exceptions import NotFoundError
 
 from gltesting import certs
 from gltesting import scheduler_grpc as schedgrpc
 from gltesting.identity import Identity
 from gltesting.node import NodeProcess
 from gltesting.utils import Network, NodeVersion, SignerVersion
+from gltesting.exposure import Exposure
 
 from clnvm import ClnVersionManager
 
@@ -45,8 +47,9 @@ class Node:
     condition: Condition
 
     def rpc(self) -> LightningRpc:
-        return LightningRpc(self.directory / "regtest" / "lightning-rpc")
+        return LightningRpc(self.directory / str(self.network) / "lightning-rpc")
 
+NodeHook = Callable[[Node], None]
 
 @dataclass
 class Challenge:
@@ -84,6 +87,7 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
         self.challenges: List[Challenge] = []
         self.next_challenge: int = 1
         self.nodes: List[Node] = []
+        self.node_started_hooks: List[NodeHook] = []
         self.versions = enumerate_cln_versions()
         self.bitcoind = bitcoind
         self.invite_codes: List[str] = []
@@ -108,7 +112,7 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
 
     @property
     def grpc_addr(self):
-        return f"https://localhost:{self.grpc_port}"
+        return Exposure.from_env().uri(self.grpc_port)
 
     async def run(self):
         """Entrypoint for the async runtime to take over."""
@@ -143,8 +147,8 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
                 return n
         from rich.pretty import pprint
         pprint(self.nodes)
-        raise ValueError(
-            f"No node with node_id={node_id} found in gltesting scheduler, do you need to register it first?"
+        raise NotFoundError(
+            f"No node with node_id={node_id.hex()} found in gltesting scheduler, do you need to register it first?"
         )
 
     def add_invite_codes(self, codes: List[schedpb.InviteCode]):
@@ -252,6 +256,8 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
         assert challenge is not None
         assert challenge.node_id == req.node_id
         assert challenge.scope == schedpb.ChallengeScope.RECOVER
+        # Raise NOT_FOUND before we sign anything for an unknown node
+        self.get_node(challenge.node_id)
         # TODO Verify that the response matches the challenge.
         hex_node_id = challenge.node_id.hex()
 
@@ -311,11 +317,12 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
             start_time = time.perf_counter()
             timeout = 10
             print("Waiting for node to become reachable")
+            probe = (Exposure.from_env().probe_host, n.process.grpc_port)
             while True:
                 try:
                     print("Pinging")
                     with socket.create_connection(
-                        ("localhost", n.process.grpc_port), timeout=0.1
+                        probe, timeout=0.1
                     ):
                         print("Successfully connected to grpc port")
                         break
@@ -324,10 +331,12 @@ class AsyncScheduler(schedgrpc.SchedulerServicer):
                     time.sleep(0.1)
                     if time.perf_counter() - start_time >= timeout:
                         raise TimeoutError(
-                            f"Waited too for port localhost:{n.process.grpc_port} to become reachable"
+                            f"Waited too for {probe} to become reachable"
                         )
             # TODO Actually wait for the port to be accessible
             time.sleep(1)
+            for hook in self.node_started_hooks:
+                hook(n)
             with n.condition:
                 n.condition.notify_all()
         except Exception as e:

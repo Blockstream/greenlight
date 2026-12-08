@@ -2,11 +2,18 @@ from dataclasses import dataclass
 from gltesting import fixtures
 from inspect import isgeneratorfunction
 from pathlib import Path
+from gltesting.external_bitcoind import ExternalBitcoinD
+from gltesting.exposure import (
+    ENV_ADVERTISE_HOST,
+    ENV_BIND_HOST,
+    ENV_SCHEDULER_PORT
+    )
+from gltesting.peers import ENV_PEERS, parse_peers
 from pyln.testing.utils import BitcoinD
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.pretty import pprint
-from typing import Any, List
+from typing import Any, List, Union, Optional
 import click
 import gltesting
 import json
@@ -31,7 +38,7 @@ logger = logging.getLogger("gltestserver")
 @dataclass
 class TestServer:
     directory: Path
-    bitcoind: BitcoinD
+    bitcoind: Union[BitcoinD, ExternalBitcoinD]
     scheduler: gltesting.scheduler.Scheduler
     finalizers: List[Any]
     clients: gltesting.clients.Clients
@@ -49,10 +56,15 @@ class TestServer:
     def metadata(self):
         """Construct a dict of config values for this TestServer."""
         cert_path = Path(os.environ.get('GL_CERT_PATH'))
+        btc = self.bitcoind
+        btc_user = getattr(btc, "rpc_user", "rpcuser")
+        btc_pass = getattr(btc, "rpc_password", "rpcpass")
+        btc_host = getattr(btc, "rpc_host", "localhost")
         return {
+            "network": getattr(btc, "network", "regtest"),
             "scheduler_grpc_uri": self.scheduler.grpc_addr,
             "grpc_web_proxy_uri": f"http://localhost:{self.grpc_web_proxy.web_port}",
-            "bitcoind_rpc_uri": f"http://rpcuser:rpcpass@localhost:{self.bitcoind.rpcport}",
+            "bitcoind_rpc_uri": f"http://{btc_user}:{btc_pass}@{btc_host}:{btc.rpcport}",
             "cert_path": str(cert_path),
             "ca_crt_path": str(cert_path / "ca.crt"),
             "nobody_crt_path": str(cert_path / "users" / "nobody.crt"),
@@ -111,6 +123,16 @@ def build(base_dir: Path):
     )
 
 
+def _validate_peers(ctx: click.Context, param: click.Parameter, value: Optional[str]) -> Optional[str]:
+    """Reject malformed --peers at startup instead of at first Schedule"""
+    if value:
+        try:
+            parse_peers(value)
+        except ValueError as e:
+            raise click.BadParameter(str(e)) from e
+    return value
+
+
 @click.group()
 def cli():
     pass
@@ -131,8 +153,25 @@ def cli():
     type=click.Path(),
     help="Where to store the metadata.json and .envrc files"
 )
-def run(directory, metadata=None):
+@click.option("--advertise-host", envvar=ENV_ADVERTISE_HOST,
+              help="Host or IP clients use to reach the scheduler and nodes. Default: localhost.")
+@click.option("--bind-host", envvar=ENV_BIND_HOST,
+              help="Interface the nodes listen on, e.g. 0.0.0.0. Default: 127.0.0.1.")
+@click.option("--scheduler-port", type=int, envvar=ENV_SCHEDULER_PORT,
+              help="Fixed scheduler port. Default: a random free port.")
+@click.option("--peers", envvar=ENV_PEERS, callback=_validate_peers,
+              help="Comma-separated <node_id>@<host>:<port> peers every node is seeded with.")
+def run(directory, metadata=None, advertise_host=None, bind_host=None, scheduler_port=None, peers=None):
     """Start a gl-testserver instance to test against."""
+    
+    for var, value in (
+        (ENV_ADVERTISE_HOST, advertise_host),
+        (ENV_BIND_HOST, bind_host),
+        (ENV_SCHEDULER_PORT, scheduler_port),
+        (ENV_PEERS, peers)
+    ):
+        if value is not None:
+            os.environ[var] = str(value)
     if not directory:
         directory = Path(tempfile.gettempdir())
     else:

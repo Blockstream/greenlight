@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+### Added
+
+- `ExternalBitcoinD` and `BITCOIND_EXTERNAL=1`: run the test harness against an already running bitcoind on regtest, signet, testnet or testnet4. GL nodes follow pyln's `TEST_NETWORK` instead of always using regtest.
+- `GL_ADVERTISE_HOST`, `GL_BIND_HOST` and `GL_SCHEDULER_PORT` (`gltestserver run --advertise-host`, `--bind-host`, `--scheduler-port`): serve the scheduler and the nodes to clients on other hosts. They set the URIs handed out, the interface the nodes listen on, a fixed scheduler port, and the certificate SANs. Unset, everything stays on `localhost`.
+- `Scheduler.node_started_hooks`: callables run on every node the scheduler starts, before its URI is returned to the client.
+- `GL_PEERS` (`gltestserver run --peers`): comma-separated `<node_id>@<host>:<port>` peers every new GL node connects to once its signer attaches, e.g. an LSP or a faucet node.
+
+### Changed
+
+- The mock scheduler answers lookups of unknown nodes with gRPC `NOT_FOUND`, like the real one, instead of a generic error. `Recover` for an unknown node fails this way before signing a certificate.
+
 ## [0.4.0] - 2026-10-12
 
 ### Added
