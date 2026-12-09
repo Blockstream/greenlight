@@ -199,15 +199,15 @@
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
                 <path d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/>
               </svg>
-              <a href="https://github.com/Blockstream/greenlight/commit/a4673f3b114bc0671d54a2feb320ec1bb08222fd" target="_blank" title="Go to Commit">
-                a4673f3
+              <a href="https://github.com/Blockstream/greenlight/commit/92c05977e5ae0b519635ba3d20723c7a493c70a2" target="_blank" title="Go to Commit">
+                92c0597
               </a>
             </div>
             <div class="git-info-item" title="Last Updated">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
                 <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm7-3.25v2.992l2.028.812a.75.75 0 0 1-.557 1.392l-2.5-1A.751.751 0 0 1 7 8.25v-3.5a.75.75 0 0 1 1.5 0Z"/>
               </svg>
-              2026-12-08
+              2026-12-09
             </div>
           </div>
         </div>
@@ -1976,6 +1976,7 @@ space
 <li><strong>Device Description</strong>: A human-readable description about the purpose of the device that is meant to be presented to the user during the pairing process.</li>
 <li><strong>Restrictions</strong>: A set of restrictions that will be used to construct the rune for the device, which will provide authorization to issue node commands.</li>
 </ul>
+<p>The pairing restrictions start with <code>pubkey=&lt;device_id&gt;</code>, which binds the rune to the new device's TLS key. Additional clauses are joined with <code>&amp;</code>. A method clause can contain <code>method=&lt;name&gt;</code> or <code>method^&lt;prefix&gt;</code> alternatives joined with <code>|</code>. An expiry clause uses <code>time&lt;</code> followed by a Unix timestamp in seconds and has no alternatives. Use lowercase RPC method names and prefixes. Sending only the key clause grants access to all methods for that device.</p>
 <h3 id="2-share-the-pairing-request">2. Share the Pairing Request</h3>
 <p>To get attestation from an already known device, the new device needs to share some data with a trusted device. This is typically done by presenting a QR code that the trusted device can scan. The data that has to be shared is in the following format:</p>
 <ul>
@@ -1994,11 +1995,7 @@ space
 </ul>
 <h3 id="4-create-credentials">4. Create Credentials</h3>
 <h4 id="signer-provides-rune">Signer Provides Rune</h4>
-<p>The signer, upon receiving the <code>ApprovePairingRequest</code>, checks the data integrity and verifies that the trusted device is allowed to attest pairing requests. After that, it generates a <strong>rune</strong>, which is an authorization token defining the restrictions for the new device. The rune:</p>
-<ul>
-<li><strong>Is Cryptographically Signed</strong>: Ensures authenticity and integrity.</li>
-<li><strong>Contains Restrictions</strong>: Specifies what actions the new device is allowed to perform.</li>
-</ul>
+<p>The signer checks the signature and verifies that the trusted device is allowed to approve pairing. It checks the approved restrictions against the same policy as the trusted device, including the exact match between the key clause and the new device's identifier. The resulting <strong>rune</strong> carries the approved restrictions and a cryptographic authenticator.</p>
 <h4 id="greenlight-supplies-credentials">Greenlight Supplies Credentials</h4>
 <p>Greenlight then delivers the necessary credentials to the new device. This includes:</p>
 <ul>
