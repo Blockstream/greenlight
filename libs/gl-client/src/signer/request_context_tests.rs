@@ -11,6 +11,7 @@ fn mk_signer() -> Signer {
         vec![0; 32],
         Network::Bitcoin,
         credentials::Nobody::default(),
+        Arc::new(super::device_state::MemoryDeviceStorage::default()),
     )
     .unwrap()
 }
