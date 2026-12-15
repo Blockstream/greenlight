@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `SignerConfig`, `StateSignatureMode`, and `Config.with_signer_config()` to configure state verification and persistent migration storage for all signers started by `NodeBuilder`.
 - `Signer.new_with_config()` and `Signer.new_from_seed_with_config()` for standalone signers. Authentication preserves the configuration; existing constructors continue to use Hard by default.
 
+### Changed
+
+- Hard and Soft modes require a persistent storage path for standalone signers and signing `NodeBuilder` calls.
+
 ## [0.5.1] - 2026-11-18
 
 ### Changed

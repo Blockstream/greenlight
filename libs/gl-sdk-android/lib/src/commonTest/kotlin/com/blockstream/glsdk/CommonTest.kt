@@ -7,7 +7,8 @@ class CommonTest {
     @Test
     fun test_signer() {
         val mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
-        val signer = Signer(mnemonic)
-        signer.start()
+        withSignerStorage { path ->
+            Signer(mnemonic, path).start().stop()
+        }
     }
 }
