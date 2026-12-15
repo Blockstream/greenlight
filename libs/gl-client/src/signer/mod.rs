@@ -513,17 +513,15 @@ impl Signer {
         let mut fees = entry.state.fee_velocity_control.clone();
         let policy = self.services.validator_factory.policy(self.network);
         let now = self.services.clock.now().as_secs();
-        for (control, spec) in [
-            (&mut velocity, policy.global_velocity_control()),
-            (&mut fees, policy.fee_velocity_control()),
-        ] {
-            control.update_spec(&spec);
-            // A signer taking over may have an earlier clock. Keep all the
-            // buckets and resume counting from its current interval.
-            control.start_sec = control
-                .start_sec
-                .min(now - now % u64::from(control.bucket_interval));
-        }
+        velocity.update_spec(&policy.global_velocity_control());
+        // A signer taking over may have an earlier clock. Retain the
+        // payment buckets and resume counting from its current interval.
+        velocity.start_sec = velocity
+            .start_sec
+            .min(now - now % u64::from(velocity.bucket_interval));
+        // Keep the common fee clock intact. stage_wallet_fee adjusts only
+        // the scratch copy used for VLS's local-time validation.
+        fees.update_spec(&policy.fee_velocity_control());
         let node = Node::restore_node(&id, entry, &self.secret, services)
             .map_err(|e| anyhow!("restoring signer node: {e}"))?;
         {
@@ -1011,8 +1009,14 @@ impl Signer {
                 .await;
         }
 
-        let incoming_state = crate::persist::State::from_signer_request(&req.signer_state)
-            .map_err(|e| Error::Other(anyhow!("Failed to decode signer state: {e}")))?;
+        // Recovery can admit unverified entries. Only a verified node
+        // entry can establish that a particular fee was already paid.
+        let incoming_state = crate::persist::State::from_signer_request(&req.signer_state, |entry| {
+            mode != StateSignatureMode::Off
+                && !entry.signature.is_empty()
+                && !signature_usage.invalid_keys.contains(&entry.key)
+        })
+        .map_err(|e| Error::Other(anyhow!("Failed to decode signer state: {e}")))?;
 
         // Reports are sent by the caller after the reply, outside any lock.
         let _request_guard = self.request_lock.lock().await;
@@ -1171,9 +1175,19 @@ impl Signer {
         fee_budget::check_payment_preapproval(&msg, &ctxrequests, self.fee_budget_limits)
             .map_err(Error::FeeBudget)?;
 
-        log::trace!("Updating state from context");
-        record_payment_context(&msg, &ctxrequests, root_handler.node()).map_err(Error::Other)?;
-        log::trace!("State updated");
+        let wallet_fee = if let Some(psbt) = fee_budget::wallet_psbt(&msg) {
+            let scratch = state
+                .lock()
+                .map_err(|_| Error::Other(anyhow!("scratch state lock poisoned")))?;
+            fee_budget::stage_wallet_fee(psbt, root_handler.node(), req.fee_time_sec, &scratch)
+                .map_err(Error::FeeBudget)?
+        } else {
+            // Pending payments may accompany unrelated wallet requests.
+            // Recording them during wallet signing would make the signed
+            // fee entry depend on local invoice expiry and payment clocks.
+            record_payment_context(&msg, &ctxrequests, root_handler.node()).map_err(Error::Other)?;
+            None
+        };
 
         // Do not put this inside authenticate_request's permissive fallback
         // or VLS's filterable policy engine.
@@ -1185,8 +1199,6 @@ impl Signer {
         )
         .map_err(Error::FeeBudget)?;
 
-        let wallet_fee =
-            fee_budget::stage_wallet_fee(&msg, root_handler.node()).map_err(Error::FeeBudget)?;
         let response = match req.context.clone() {
             Some(HsmRequestContext { dbid: 0, .. }) | None => {
                 // This is the main daemon talking to us.
@@ -1242,16 +1254,6 @@ impl Signer {
             }
         };
 
-        if let Some(fees) = wallet_fee {
-            let node = root_handler.node();
-            let mut state = node.get_state();
-            state.fee_velocity_control = fees;
-            // The node persists into this request's scratch state.
-            node.get_persister()
-                .update_node(&node.get_id(), &state)
-                .map_err(|e| Error::Other(anyhow!("persisting wallet fee: {e:?}")))?;
-        }
-
         #[cfg(feature = "backup")]
         let post_backup_state;
 
@@ -1263,6 +1265,9 @@ impl Signer {
                     e
                 ))
             })?;
+            if let Some(fees) = wallet_fee {
+                fees.persist(&mut state, &self.id).map_err(Error::Other)?;
+            }
             state
                 .resign_signatures(|key, version, value| {
                     self.sign_state_payload(key, version, value)
@@ -2195,6 +2200,7 @@ mod tests {
 
     fn heartbeat_request(entries: Vec<SignerStateEntry>) -> HsmRequest {
         HsmRequest {
+            fee_time_sec: 0,
             request_id: 0,
             context: None,
             raw: heartbeat_raw(),
@@ -3026,6 +3032,7 @@ mod tests {
         let msg = hex::decode("0017000B48656c6c6f20776f726c64").unwrap();
         assert!(signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: msg,
@@ -3050,6 +3057,7 @@ mod tests {
         assert_eq!(
             signer
                 .process_request(HsmRequest {
+                    fee_time_sec: 0,
                     request_id: 0,
                     context: None,
                     raw: vec![],
@@ -3078,6 +3086,7 @@ mod tests {
         let signer = mk_signer(StateSignatureMode::Soft);
         let key = "state/test".to_string();
         let req = HsmRequest {
+            fee_time_sec: 0,
             request_id: 42,
             context: None,
             raw: heartbeat_raw(),
@@ -3100,6 +3109,7 @@ mod tests {
         entry.signature = vec![1u8; COMPACT_SIGNATURE_LEN];
         let err = signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3117,6 +3127,7 @@ mod tests {
         let signer = mk_signer(StateSignatureMode::Hard);
         let err = signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3136,6 +3147,7 @@ mod tests {
         entry.signature = vec![2u8; COMPACT_SIGNATURE_LEN];
         let err = signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3158,6 +3170,7 @@ mod tests {
 
         let res = signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3176,6 +3189,7 @@ mod tests {
         let missing = mk_state_entry("state/missing", 1, json!({"v": 2}));
         let res = signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3194,6 +3208,7 @@ mod tests {
         invalid1.signature = vec![4u8; COMPACT_SIGNATURE_LEN];
         signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 1,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3213,6 +3228,7 @@ mod tests {
         invalid2.signature = vec![5u8; COMPACT_SIGNATURE_LEN];
         let res2 = signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 2,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3237,6 +3253,7 @@ mod tests {
         for (key, request_id) in [("state/missing1", 10u32), ("state/missing2", 11u32)] {
             signer
                 .process_request(HsmRequest {
+                    fee_time_sec: 0,
                     request_id,
                     context: None,
                     raw: heartbeat_raw(),
@@ -3262,6 +3279,7 @@ mod tests {
 
         signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 12,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3295,6 +3313,7 @@ mod tests {
 
         signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 13,
                 context: None,
                 raw: heartbeat_raw(),
@@ -3366,6 +3385,7 @@ mod tests {
         };
         let err = signer
             .process_request(HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: heartbeat_raw(),

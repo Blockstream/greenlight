@@ -515,6 +515,7 @@ impl Node for PluginNodeServer {
                 let msg = vls_protocol::msgs::GetHeartbeat {};
                 use vls_protocol::msgs::SerBolt;
                 let req = crate::pb::HsmRequest {
+                    fee_time_sec: 0,
                     // Notice that the request_counter starts at 1000, to
                     // avoid collisions.
                     request_id: 0,

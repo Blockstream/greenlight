@@ -103,6 +103,10 @@ message HsmRequest {
 	// Currently active requests that are used to justify changes
 	// in state.
 	repeated PendingRequest requests = 5;
+
+	// Unix seconds sampled on first delivery and shared across signers.
+	// Signers validate this against their own clocks. Zero means absent.
+	uint64 fee_time_sec = 6;
 }
 
 message Empty {}

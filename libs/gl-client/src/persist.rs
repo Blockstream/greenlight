@@ -11,7 +11,7 @@ pub use splice::{
 pub(crate) use splice::{CandidateFundingFacts, WalletInput};
 pub(crate) use splice::{SpliceOrigin, SplicePhase, SpliceSessionV1};
 
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, Context};
 use lightning_signer::bitcoin::hashes::{sha256, Hash};
 use lightning_signer::bitcoin::secp256k1::PublicKey;
 use lightning_signer::chain::tracker::ChainTracker;
@@ -37,6 +37,7 @@ use self::canonical::{canonical_json_bytes, CanonicalJsonValue};
 
 const NODE_PREFIX: &str = "nodes";
 const NODE_STATE_PREFIX: &str = "nodestates";
+const WALLET_FEES: &str = "wallet_fees";
 const CHANNEL_PREFIX: &str = "channels";
 const ALLOWLIST_PREFIX: &str = "allowlists";
 const TRACKER_PREFIX: &str = "trackers";
@@ -52,11 +53,14 @@ pub struct PeerEntry {
     pub features: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct StateEntry {
     version: u64,
     value: serde_json::Value,
     signature: Vec<u8>,
+    // Local bookkeeping only. Neither the wire format nor the watermark
+    // can tell us whether this signer verified the incoming receipts.
+    wallet_fees_trusted: bool,
 }
 
 impl StateEntry {
@@ -65,6 +69,7 @@ impl StateEntry {
             version,
             value,
             signature: vec![],
+            wallet_fees_trusted: true,
         }
     }
 
@@ -127,6 +132,7 @@ impl<'de> Deserialize<'de> for StateEntry {
                     version,
                     value,
                     signature,
+                    ..Default::default()
                 })
             }
         }
@@ -181,7 +187,50 @@ impl State {
             .values
             .get_mut(&key)
             .expect("attempting to update non-existent node");
-        *v = StateEntry::new(v.version + 1, serde_json::to_value(node_state).unwrap());
+        let mut value = serde_json::to_value(node_state).unwrap();
+        // Preserve trusted receipts on unrelated VLS writes. A policy
+        // reset first clears the in-memory counter (see stage_wallet_fee),
+        // then drops the old receipts here when VLS persists the change.
+        if v.wallet_fees_trusted && value["fee_velocity_control"] == v.value["fee_velocity_control"]
+        {
+            if let Some(receipts) = v.value.get_mut(WALLET_FEES) {
+                value[WALLET_FEES] = receipts.take();
+            }
+        }
+        *v = StateEntry::new(v.version + 1, value);
+        Ok(())
+    }
+
+    fn node_state_key(node_id: &[u8]) -> String {
+        format!("{NODE_STATE_PREFIX}/{}", hex::encode(node_id))
+    }
+
+    pub(crate) fn wallet_fees(&self, node_id: &[u8]) -> Option<&serde_json::Value> {
+        self.values
+            .get(&Self::node_state_key(node_id))
+            .filter(|entry| entry.wallet_fees_trusted)?
+            .value
+            .get(WALLET_FEES)
+    }
+
+    // The receipts and counter must be covered by the same state signature.
+    // Leave other fields (including the payment clock) byte-for-byte intact.
+    pub(crate) fn update_wallet_fees(
+        &mut self,
+        node_id: &[u8],
+        fees: vls_persist::model::VelocityControl,
+        receipts: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let key = Self::node_state_key(node_id);
+        let entry = self
+            .values
+            .get_mut(&key)
+            .context("missing signer node state")?;
+        entry.value["fee_velocity_control"] = serde_json::to_value(fees)?;
+        entry.value[WALLET_FEES] = receipts;
+        entry.wallet_fees_trusted = true;
+        entry.version += 1;
+        entry.signature.clear();
         Ok(())
     }
 
@@ -536,6 +585,7 @@ impl State {
 
                     if v.version == newver {
                         if v.value == incoming.value && v.signature != incoming.signature {
+                            v.wallet_fees_trusted |= incoming.wallet_fees_trusted;
                             trace!("Updating signature for key {} at version={}", key, newver);
                             res.changes.push((key.to_owned(), Some(v.version), newver));
                             v.signature = incoming.signature.clone();
@@ -624,6 +674,13 @@ impl State {
         for (key, entry) in self.values.iter_mut() {
             if key.starts_with(PEER_PREFIX) || !entry.signature.is_empty() {
                 continue;
+            }
+            // Soft migration and operator recovery can sign unsigned
+            // totals. Never certify retry credit from an unverified entry.
+            if !entry.wallet_fees_trusted && key.split('/').next() == Some(NODE_STATE_PREFIX) {
+                if let Some(value) = entry.value.as_object_mut() {
+                    value.remove(WALLET_FEES);
+                }
             }
             // Stop one short of TOMBSTONE_VERSION so a bump can never turn a
             // live entry into a tombstone.
@@ -748,12 +805,14 @@ fn decode_entry(entry: &crate::pb::SignerStateEntry) -> anyhow::Result<StateEntr
         version: entry.version,
         value,
         signature: entry.signature.clone(),
+        ..Default::default()
     })
 }
 
 impl State {
     pub(crate) fn from_signer_request(
         entries: &[crate::pb::SignerStateEntry],
+        verified: impl Fn(&crate::pb::SignerStateEntry) -> bool,
     ) -> anyhow::Result<Self> {
         let mut state = Self::new();
         for entry in entries {
@@ -767,12 +826,14 @@ impl State {
                         );
                     }
                 }
-            } else if state
-                .values
-                .insert(entry.key.clone(), decode_entry(entry)?)
-                .is_some()
-            {
-                bail!("duplicate signer state entry {}", entry.key);
+            } else {
+                let mut decoded = decode_entry(entry)?;
+                if decoded.value.get(WALLET_FEES).is_some() {
+                    decoded.wallet_fees_trusted = verified(entry);
+                }
+                if state.values.insert(entry.key.clone(), decoded).is_some() {
+                    bail!("duplicate signer state entry {}", entry.key);
+                }
             }
         }
         Ok(state)
@@ -1200,6 +1261,7 @@ mod tests {
                 version: 4,
                 value: json!({"v": 4}),
                 signature: vec![7, 8, 9],
+                ..Default::default()
             },
         );
         let state = State { values };
@@ -1273,6 +1335,7 @@ mod tests {
                 version: 2,
                 value: json!({"v": 2}),
                 signature: vec![21, 22, 23],
+                ..Default::default()
             },
         );
         let incoming = State {
@@ -1296,6 +1359,7 @@ mod tests {
                 version: 2,
                 value: json!({"v": 1}),
                 signature: vec![1],
+                ..Default::default()
             },
         );
         let mut base = State {
@@ -1309,6 +1373,7 @@ mod tests {
                 version: 2,
                 value: json!({"v": 1}),
                 signature: vec![9, 9],
+                ..Default::default()
             },
         );
         let incoming = State {
@@ -1332,6 +1397,7 @@ mod tests {
                 version: 2,
                 value: json!({"v": 1}),
                 signature: vec![1],
+                ..Default::default()
             },
         );
         let mut base = State {
@@ -1345,6 +1411,7 @@ mod tests {
                 version: 2,
                 value: json!({"v": 999}),
                 signature: vec![9, 9],
+                ..Default::default()
             },
         );
         let incoming = State {
@@ -1408,6 +1475,7 @@ mod tests {
                 version: 5,
                 value: json!({"v": 5}),
                 signature: vec![1],
+                ..Default::default()
             },
         );
         let old = State { values: old_values };
@@ -1419,6 +1487,7 @@ mod tests {
                 version: 5,
                 value: json!({"v": 5}),
                 signature: vec![2, 3],
+                ..Default::default()
             },
         );
         let new = State { values: new_values };
@@ -1505,6 +1574,7 @@ mod tests {
                 version: 8,
                 value: json!({"v": 8}),
                 signature: vec![1],
+                ..Default::default()
             },
         );
         let old = State { values: old_values };
@@ -1516,6 +1586,7 @@ mod tests {
                 version: 8,
                 value: json!({"v": 8}),
                 signature: vec![4, 5, 6],
+                ..Default::default()
             },
         );
         let new = State { values: new_values };
@@ -1615,6 +1686,7 @@ mod tests {
                 version: 1,
                 value: json!({"v": 1}),
                 signature: vec![9, 9],
+                ..Default::default()
             },
         );
         values.insert(
@@ -1623,6 +1695,7 @@ mod tests {
                 version: 2,
                 value: json!({"v": 2}),
                 signature: vec![],
+                ..Default::default()
             },
         );
 

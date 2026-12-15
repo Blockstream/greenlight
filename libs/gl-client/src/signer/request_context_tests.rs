@@ -73,6 +73,10 @@ fn signed_context(
     }
 }
 
+pub(super) fn signed_pay(signer: &Signer, payment: &model::cln::PayRequest) -> PendingRequest {
+    signed_context(signer, &keypair(&pkcs8()), "/cln.Node/Pay", frame(payment))
+}
+
 fn configure(signer: &Signer, key: &EcdsaKeyPair, address: &str) -> PendingRequest {
     let frame = frame(&pb::GlConfig {
         close_to_addr: address.into(),

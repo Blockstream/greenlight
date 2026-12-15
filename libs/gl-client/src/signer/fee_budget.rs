@@ -3,10 +3,12 @@
 
 use crate::pb::HsmRequestContext;
 use anyhow::{anyhow, bail, Context, Result};
-use lightning_signer::bitcoin::Transaction;
+use lightning_signer::bitcoin::{psbt::Psbt, Transaction, Txid};
 use lightning_signer::channel::{Channel, ChannelId, ChannelSlot};
 use lightning_signer::node::Node;
 use lightning_signer::util::velocity::VelocityControl;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use vls_protocol::model::Htlc;
 use vls_protocol::msgs::Message;
 
@@ -178,27 +180,187 @@ fn check_tx(tx: &Transaction, input_sat: u64, cap_sat: u64, kind: &str) -> Resul
     )
 }
 
-/// VLS can approve an unknown destination after its policy check returns
-/// early, skipping its fee counter. Stage the miner fee for either approval
-/// path and persist it only once signing succeeds.
-pub(super) fn stage_wallet_fee(message: &Message, node: &Node) -> Result<Option<VelocityControl>> {
-    let psbt = match message {
-        Message::SignWithdrawal(m) => m.psbt.0.psbt(),
-        Message::SignHtlcTxMingle(m) => m.psbt.0.psbt(),
-        Message::SignAnchorspend(m) => m.psbt.0.psbt(),
-        _ => return Ok(None),
-    };
+// A proposal near a boundary can cover two adjacent VLS buckets.
+// This margin is shorter than half the smallest bucket (five minutes).
+const FEE_BUCKET_MARGIN_SECS: u64 = 60;
+
+#[derive(Debug, Deserialize, Serialize)]
+struct FeeReceipt {
+    bucket: u64,
+    msat: u64,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct FeeHistory {
+    receipts: BTreeMap<Txid, FeeReceipt>,
+    // The part of the oldest bucket still protected by clock uncertainty.
+    expiring_msat: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct WalletFees {
+    control: VelocityControl,
+    history: FeeHistory,
+}
+
+impl WalletFees {
+    pub(super) fn persist(self, state: &mut crate::persist::State, node_id: &[u8]) -> Result<()> {
+        state.update_wallet_fees(
+            node_id,
+            self.control.into(),
+            serde_json::to_value(self.history)?,
+        )
+    }
+
+    /// Charge in the latest plausible bucket and expire only what the
+    /// earliest plausible clock would expire. The node controls the proposed
+    /// time, so neither backdating nor advancing it may increase the budget.
+    fn advance(&mut self, proposed: u64, now: u64) -> Result<()> {
+        let fees = &mut self.control;
+        let interval = u64::from(fees.bucket_interval);
+        let bucket = |time: u64| time - time % interval;
+        let local = bucket(now);
+        let (earliest, latest) = if proposed == 0 {
+            (local, local) // Legacy plugin.
+        } else {
+            let lower = proposed.saturating_sub(FEE_BUCKET_MARGIN_SECS);
+            let upper = proposed
+                .checked_add(FEE_BUCKET_MARGIN_SECS)
+                .context("wallet fee timestamp overflow")?;
+            (bucket(lower), bucket(upper))
+        };
+        // A delayed request is valid throughout either proposed bucket.
+        // Only the shared bounds drive the signed state transition.
+        if !(earliest..=latest).contains(&local) {
+            bail!("wallet fee bucket incompatible with local clock");
+        }
+
+        let window = interval * fees.buckets.len() as u64;
+        if earliest >= fees.start_sec {
+            let oldest = fees
+                .buckets
+                .last_mut()
+                .context("missing wallet fee buckets")?;
+            *oldest = oldest
+                .checked_sub(self.history.expiring_msat)
+                .context("invalid expiring wallet fees")?;
+            self.history.expiring_msat = 0;
+            fees.insert(earliest, 0);
+        }
+        // When the proposal spans two buckets, retain the outgoing fees
+        // (including legacy fees) until a later proposal rules out the
+        // earlier bucket.
+        if latest.saturating_sub(fees.start_sec) >= interval {
+            self.history.expiring_msat =
+                *fees.buckets.last().context("missing wallet fee buckets")?;
+            fees.insert(latest, 0);
+            let oldest = fees
+                .buckets
+                .last_mut()
+                .context("missing wallet fee buckets")?;
+            *oldest = oldest
+                .checked_add(self.history.expiring_msat)
+                .context("wallet fee overflow")?;
+        }
+        self.history.receipts.retain(|_, receipt| {
+            let age = fees.start_sec.saturating_sub(receipt.bucket);
+            age < window || (age == window && self.history.expiring_msat != 0)
+        });
+        Ok(())
+    }
+}
+
+pub(super) fn wallet_psbt(message: &Message) -> Option<&Psbt> {
+    match message {
+        Message::SignWithdrawal(m) => Some(m.psbt.0.psbt()),
+        Message::SignHtlcTxMingle(m) => Some(m.psbt.0.psbt()),
+        Message::SignAnchorspend(m) => Some(m.psbt.0.psbt()),
+        _ => None,
+    }
+}
+
+/// VLS can approve an unknown destination before it checks fee velocity.
+/// Always enforce the miner fee here, then let VLS run its own checks on
+/// the request-local node. Only a successful new charge is persisted.
+pub(super) fn stage_wallet_fee(
+    psbt: &Psbt,
+    node: &Node,
+    proposed: u64,
+    state: &crate::persist::State,
+) -> Result<Option<WalletFees>> {
     let fee_msat = psbt
         .fee()
         .context("calculating wallet transaction fee")?
         .to_sat()
         .checked_mul(1000)
         .context("wallet fee overflows msat")?;
-    let mut fees = node.get_state().fee_velocity_control.clone();
-    if !fees.insert(node.get_clock().now().as_secs(), fee_msat) {
-        bail!("wallet fee exceeds cumulative on-chain fee allowance");
-    }
-    Ok(Some(fees))
+    let txid = psbt.unsigned_tx.compute_txid();
+    let now = node.get_clock().now().as_secs();
+    let control = node.get_state().fee_velocity_control.clone();
+    let interval = u64::from(control.bucket_interval);
+    // On a policy reset VLS clears the in-memory control before
+    // State::update_node can drop the corresponding persisted receipts.
+    let history = if control.velocity() == 0 {
+        FeeHistory::default()
+    } else {
+        state
+            .wallet_fees(&node.get_id().serialize())
+            .map(FeeHistory::deserialize)
+            .transpose()?
+            .unwrap_or_default()
+    };
+    let mut fees = WalletFees { control, history };
+
+    let (mut validation, staged) = if let Some(receipt) = fees.history.receipts.get(&txid) {
+        // The unsigned txid commits to the outpoints and outputs, but not
+        // the input values supplied in the PSBT.
+        if receipt.msat != fee_msat {
+            bail!("wallet retry changed the transaction fee");
+        }
+        // VLS adds the fee during validation. Remove only this transaction's
+        // prior charge from its scratch copy, even when the budget is full.
+        let mut validation = fees.control;
+        let age = validation
+            .start_sec
+            .checked_sub(receipt.bucket)
+            .context("invalid wallet fee bucket")?;
+        let index = (age / interval) as usize;
+        // A fee awaiting expiry shares the oldest bucket.
+        let bucket = if index == validation.buckets.len() && fees.history.expiring_msat >= fee_msat
+        {
+            validation.buckets.last_mut()
+        } else {
+            validation.buckets.get_mut(index)
+        }
+        .context("missing wallet fee bucket")?;
+        *bucket = bucket
+            .checked_sub(fee_msat)
+            .context("missing wallet fee charge")?;
+        (validation, None)
+    } else if fee_msat == 0 {
+        // Zero-fee requests should neither grow the receipt set nor move
+        // the signed clock.
+        (fees.control, None)
+    } else {
+        fees.advance(proposed, now)?;
+        let validation = fees.control.clone();
+        if !fees.control.insert(fees.control.start_sec, fee_msat) {
+            bail!("wallet fee exceeds cumulative on-chain fee allowance");
+        }
+        fees.history.receipts.insert(
+            txid,
+            FeeReceipt {
+                bucket: fees.control.start_sec,
+                msat: fee_msat,
+            },
+        );
+        (validation, Some(fees))
+    };
+    // VLS subtracts start_sec from its local clock without checking for
+    // underflow. Only its temporary copy needs a local time origin.
+    validation.start_sec = validation.start_sec.min(now - now % interval);
+    node.get_state().fee_velocity_control = validation;
+    Ok(staged)
 }
 
 // VLS builds phase-2 outputs directly from these values, including only the
@@ -405,7 +567,11 @@ pub(super) fn check_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signer::{auth, model, record_invoice, Signer};
+    use crate::pb::{HsmRequest, HsmResponse, SignerStateEntry};
+    use crate::signer::{
+        auth, device_state::MemoryDeviceStorage, model, record_invoice, Signer, SignerConfig,
+        StateSignatureMode, StateSignatureOverrideConfig, STATE_SIGNATURE_OVERRIDE_ACK,
+    };
     use lightning_signer::bitcoin::hashes::{sha256, Hash};
     use lightning_signer::bitcoin::secp256k1::{Message as SecpMessage, Secp256k1, SecretKey};
     use lightning_signer::bitcoin::Network;
@@ -416,23 +582,36 @@ mod tests {
     use lightning_signer::policy::validator::CommitmentSignatures;
     use lightning_signer::tx::tx::{CommitmentInfo2, HTLCInfo2};
     use std::sync::Arc;
-    use vls_protocol::serde_bolt::{Octets, WithSize};
+    use vls_protocol::model::PubKey;
+    use vls_protocol::msgs::{GetHeartbeat, SerBolt, SignWithdrawal};
+    use vls_protocol::psbt::StreamedPSBT;
+    use vls_protocol::serde_bolt::{Array, Octets, WithSize};
     use vls_protocol_signer::handler::Handler;
 
-    fn fixture() -> (Signer, Arc<Node>) {
-        let signer = Signer::new(
+    fn open_signer(store: Arc<MemoryDeviceStorage>) -> Signer {
+        Signer::new(
             vec![1; 32],
             Network::Bitcoin,
             crate::credentials::Nobody::default(),
-            Arc::new(super::super::device_state::MemoryDeviceStorage::default()),
+            store,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn fixture() -> (Signer, Arc<Node>) {
+        let signer = open_signer(Arc::default());
         let node = signer.handler().unwrap().node().clone();
         (signer, node)
     }
 
     // Small finite limits and a fixed clock keep window-boundary tests deterministic.
     fn limited_signer() -> (Signer, Arc<lightning_signer::util::clock::ManualClock>) {
+        limited_signer_with_config(SignerConfig::default())
+    }
+
+    fn limited_signer_with_config(
+        config: SignerConfig,
+    ) -> (Signer, Arc<lightning_signer::util::clock::ManualClock>) {
         use lightning_signer::policy::simple_validator::make_default_simple_policy;
         use lightning_signer::util::clock::ManualClock;
         use lightning_signer::util::velocity::{VelocityControlIntervalType, VelocityControlSpec};
@@ -440,12 +619,9 @@ mod tests {
             vec![1; 32],
             Network::Bitcoin,
             crate::credentials::Nobody::default(),
-            crate::signer::SignerConfig {
-                state_signature_mode: crate::signer::StateSignatureMode::Hard,
-                device_storage: Some(Arc::new(
-                    super::super::device_state::MemoryDeviceStorage::default(),
-                )),
-                ..Default::default()
+            SignerConfig {
+                device_storage: Some(Arc::new(MemoryDeviceStorage::default())),
+                ..config
             },
         )
         .unwrap();
@@ -522,12 +698,22 @@ mod tests {
     }
 
     fn amountless_payment() -> (model::cln::PayRequest, PaymentHash) {
+        amountless_payment_at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap(),
+        )
+    }
+
+    fn amountless_payment_at(
+        timestamp: std::time::Duration,
+    ) -> (model::cln::PayRequest, PaymentHash) {
         use lightning_signer::lightning_invoice::{Currency, InvoiceBuilder};
         let invoice = InvoiceBuilder::new(Currency::Bitcoin)
             .description("amountless payment".to_string())
             .payment_hash(sha256::Hash::hash(&[3; 32]))
             .payment_secret(PaymentSecret([4; 32]))
-            .current_timestamp()
+            .duration_since_epoch(timestamp)
             .min_final_cltv_expiry_delta(18)
             .build_signed(|m| {
                 Secp256k1::new()
@@ -800,8 +986,6 @@ mod tests {
 
     #[tokio::test]
     async fn signed_snapshot_preserves_payment_velocity_and_fulfillment() {
-        use crate::pb::HsmRequest;
-        use vls_protocol::msgs::{GetHeartbeat, SerBolt};
         let (signer, _) = limited_signer();
         let node = signer.handler().unwrap().node().clone();
         let (mut pay, hash) = amountless_payment();
@@ -825,21 +1009,14 @@ mod tests {
                 .update_node(&node.get_id(), &state)
                 .unwrap();
         }
-        let heartbeat = HsmRequest {
-            raw: GetHeartbeat {}.as_vec(),
-            ..Default::default()
-        };
         let snapshot = signer
-            .process_request(heartbeat.clone())
+            .process_request(heartbeat(vec![]))
             .await
             .unwrap()
             .signer_state;
         let (restarted, _) = limited_signer();
         restarted
-            .process_request(HsmRequest {
-                signer_state: snapshot,
-                ..heartbeat
-            })
+            .process_request(heartbeat(snapshot))
             .await
             .unwrap();
 
@@ -871,10 +1048,8 @@ mod tests {
 
     #[tokio::test]
     async fn signer_with_earlier_clock_preserves_both_velocity_counters() {
-        use crate::pb::HsmRequest;
         use lightning_signer::util::clock::Clock;
         use std::time::Duration;
-        use vls_protocol::msgs::{GetHeartbeat, SerBolt};
 
         let (signer, clock) = limited_signer();
         let (restarted, earlier_clock) = limited_signer();
@@ -892,20 +1067,13 @@ mod tests {
                 .update_node(&node.get_id(), &state)
                 .unwrap();
         }
-        let heartbeat = HsmRequest {
-            raw: GetHeartbeat {}.as_vec(),
-            ..Default::default()
-        };
         let snapshot = signer
-            .process_request(heartbeat.clone())
+            .process_request(heartbeat(vec![]))
             .await
             .unwrap()
             .signer_state;
         restarted
-            .process_request(HsmRequest {
-                signer_state: snapshot,
-                ..heartbeat
-            })
+            .process_request(heartbeat(snapshot))
             .await
             .unwrap();
 
@@ -913,25 +1081,26 @@ mod tests {
         let mut state = handler.node().get_state();
         assert!(state.velocity_control.insert(earlier.as_secs(), 100));
         assert_eq!(state.velocity_control.velocity(), 1_100);
-        assert!(state.fee_velocity_control.insert(earlier.as_secs(), 100));
-        assert_eq!(state.fee_velocity_control.velocity(), 2_100);
+        assert_eq!(state.fee_velocity_control.velocity(), 2_000);
+        drop(state);
+        // Exercise VLS on the earlier clock without moving the signed fee
+        // bucket backwards or losing the existing 2,000 msat.
+        let mut psbt = withdrawal_psbt(&restarted);
+        psbt.unsigned_tx.output[0].value = lightning_signer::bitcoin::Amount::from_sat(50_002);
+        restarted
+            .process_request(HsmRequest {
+                raw: withdrawal(psbt).as_vec(),
+                fee_time_sec: earlier.as_secs(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(fee_spent(&restarted), 250_000);
     }
 
-    #[tokio::test]
-    async fn signed_wallet_fee_is_shared_across_handlers() {
-        use crate::pb::HsmRequest;
-        use lightning_signer::bitcoin::{
-            psbt::Psbt, transaction::Version, Address, Amount, ScriptBuf, TxOut,
-        };
+    fn withdrawal_psbt(signer: &Signer) -> Psbt {
+        use lightning_signer::bitcoin::{Address, Amount, ScriptBuf, TxOut};
         use lightning_signer::wallet::Wallet;
-        use vls_protocol::model::{PubKey, Utxo};
-        use vls_protocol::msgs::{
-            GetHeartbeat, SerBolt, SignAnchorspend, SignHtlcTxMingle, SignWithdrawal,
-        };
-        use vls_protocol::psbt::StreamedPSBT;
-        use vls_protocol::serde_bolt::Array;
-
-        let (signer, _) = limited_signer();
         let node = signer.handler().unwrap().node().clone();
         let destination = Address::p2wsh(&ScriptBuf::new(), signer.network);
         // Exercise VLS's explicit-approval path in the permissive build and
@@ -940,7 +1109,6 @@ mod tests {
         node.add_allowlist(&[destination.to_string()]).unwrap();
         let mut payment = tx(50_000);
         payment.output[0].script_pubkey = destination.script_pubkey();
-        let prevout = payment.input[0].previous_output;
         let mut psbt = Psbt::from_unsigned_tx(payment).unwrap();
         psbt.inputs[0].witness_utxo = Some(TxOut {
             value: Amount::from_sat(50_250),
@@ -949,7 +1117,13 @@ mod tests {
                 .unwrap()
                 .script_pubkey(),
         });
-        let withdrawal = |psbt| SignWithdrawal {
+        psbt
+    }
+
+    fn withdrawal(psbt: Psbt) -> SignWithdrawal {
+        use vls_protocol::model::Utxo;
+        let prevout = psbt.unsigned_tx.input[0].previous_output;
+        SignWithdrawal {
             utxos: Array(vec![Utxo {
                 txid: prevout.txid,
                 outnum: prevout.vout,
@@ -961,7 +1135,41 @@ mod tests {
                 is_in_coinbase: false,
             }]),
             psbt: WithSize(StreamedPSBT::new(psbt)),
-        };
+        }
+    }
+
+    fn heartbeat(signer_state: Vec<SignerStateEntry>) -> HsmRequest {
+        HsmRequest {
+            raw: GetHeartbeat {}.as_vec(),
+            signer_state,
+            ..Default::default()
+        }
+    }
+
+    fn signed_node_state(entries: &[SignerStateEntry]) -> &SignerStateEntry {
+        entries
+            .iter()
+            .find(|e| e.key.starts_with("nodestates/"))
+            .unwrap()
+    }
+
+    fn fee_spent(signer: &Signer) -> u64 {
+        signer
+            .handler()
+            .unwrap()
+            .node()
+            .get_state()
+            .fee_velocity_control
+            .velocity()
+    }
+
+    #[tokio::test]
+    async fn signed_wallet_fee_is_shared_across_handlers() {
+        use lightning_signer::bitcoin::transaction::Version;
+        use vls_protocol::msgs::{SignAnchorspend, SignHtlcTxMingle};
+
+        let (signer, _) = limited_signer();
+        let psbt = withdrawal_psbt(&signer);
         // The fee fits the allowance, but VLS requires a version-two transaction.
         let mut unsupported = psbt.clone();
         unsupported.unsigned_tx.version = Version::ONE;
@@ -976,38 +1184,33 @@ mod tests {
             matches!(rejected, crate::signer::Error::Other(_)),
             "{rejected}"
         );
-        assert_eq!(
-            signer
-                .handler()
-                .unwrap()
-                .node()
-                .get_state()
-                .fee_velocity_control
-                .velocity(),
-            0
-        );
-        let withdrawal = withdrawal(psbt.clone());
+        assert_eq!(fee_spent(&signer), 0);
         let reply = signer
             .process_request(HsmRequest {
-                raw: withdrawal.as_vec(),
+                raw: withdrawal(psbt.clone()).as_vec(),
                 ..Default::default()
             })
             .await
             .unwrap();
         let (restarted, _) = limited_signer();
         restarted
-            .process_request(HsmRequest {
-                raw: GetHeartbeat {}.as_vec(),
-                signer_state: reply.signer_state,
-                ..Default::default()
-            })
+            .process_request(heartbeat(reply.signer_state))
             .await
             .unwrap();
         let node = restarted.handler().unwrap().node().clone();
         assert_eq!(node.get_state().fee_velocity_control.velocity(), 250_000);
         let peer_id = PubKey(node.get_id().serialize());
+        let mut psbt = psbt;
+        psbt.unsigned_tx.input[0].previous_output.vout = 1;
+        let mut free = psbt.clone();
+        free.unsigned_tx.output[0].value = lightning_signer::bitcoin::Amount::from_sat(50_250);
+        assert!(
+            stage_wallet_fee(&free, &node, 0, &restarted.state.lock().unwrap())
+                .unwrap()
+                .is_none()
+        );
         let messages = [
-            Message::SignWithdrawal(withdrawal),
+            Message::SignWithdrawal(withdrawal(psbt.clone())),
             Message::SignHtlcTxMingle(SignHtlcTxMingle {
                 peer_id: peer_id.clone(),
                 dbid: 1,
@@ -1022,11 +1225,580 @@ mod tests {
             }),
         ];
         for message in &messages {
-            assert!(stage_wallet_fee(message, &node)
-                .unwrap_err()
-                .to_string()
-                .contains("cumulative"));
+            assert!(stage_wallet_fee(
+                wallet_psbt(message).unwrap(),
+                &node,
+                0,
+                &restarted.state.lock().unwrap()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("cumulative"));
         }
+    }
+
+    #[tokio::test]
+    async fn commitment_and_revocation_retries_preserve_enforcement_state() {
+        use vls_protocol::model::DisclosedSecret;
+        use vls_protocol::msgs::{SignRemoteCommitmentTx2, ValidateRevocation};
+
+        let (signer, _, context) = channel_fixture();
+        let snapshot = signer.process_request(heartbeat(vec![])).await.unwrap();
+        let control = open_signer(Arc::default());
+        control
+            .process_request(heartbeat(snapshot.signer_state))
+            .await
+            .unwrap();
+        let commit = |number, secret| {
+            let key = SecretKey::from_slice(&[secret; 32]).unwrap();
+            SignRemoteCommitmentTx2 {
+                remote_per_commitment_point: PubKey(key.public_key(&Secp256k1::new()).serialize()),
+                commitment_number: number,
+                feerate: 1000,
+                // 724 weight units for a commitment with no HTLCs.
+                to_local_value_sat: 1_000_000 - 724,
+                to_remote_value_sat: 0,
+                htlcs: Array(vec![]),
+            }
+            .as_vec()
+        };
+        let revoke = ValidateRevocation {
+            commitment_number: 0,
+            commitment_secret: DisclosedSecret([2; 32]),
+        }
+        .as_vec();
+        let channel = |entries: Vec<SignerStateEntry>| {
+            entries
+                .into_iter()
+                .find(|entry| entry.key.starts_with("channels/"))
+                .unwrap()
+        };
+        // Only one signer sees retries. Both must reach the same channel state.
+        for raw in [commit(0, 2), commit(1, 3), revoke] {
+            let req = HsmRequest {
+                context: Some(context.clone()),
+                raw,
+                ..Default::default()
+            };
+            let once = control.process_request(req.clone()).await.unwrap();
+            let first = signer.process_request(req.clone()).await.unwrap();
+            let retry = signer.process_request(req).await.unwrap();
+            assert_eq!(once.raw, first.raw);
+            assert_eq!(first.raw, retry.raw);
+            let before = channel(first.signer_state);
+            let after = channel(retry.signer_state);
+            assert_eq!(before.value, after.value);
+            assert_eq!(after.value, channel(once.signer_state).value);
+            // Persisting the same VLS state again still advances the watermark.
+            assert!(after.version > before.version);
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawal_retry_preserves_signed_fee_state() {
+        for restart in [false, true] {
+            let store = Arc::new(MemoryDeviceStorage::default());
+            let mut signer = open_signer(store.clone());
+            let mut psbt = withdrawal_psbt(&signer);
+            let req = HsmRequest {
+                raw: withdrawal(psbt.clone()).as_vec(),
+                ..Default::default()
+            };
+            let first = signer.process_request(req.clone()).await.unwrap();
+            assert_eq!(fee_spent(&signer), 250_000);
+            // Unrelated VLS writes must preserve the first receipt.
+            {
+                let node = signer.handler().unwrap().node().clone();
+                node.get_persister()
+                    .update_node(&node.get_id(), &node.get_state())
+                    .unwrap();
+            }
+            psbt.unsigned_tx.input[0].previous_output.vout = 1;
+            let second = signer
+                .process_request(HsmRequest {
+                    raw: withdrawal(psbt).as_vec(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if restart {
+                drop(signer);
+                signer = open_signer(store);
+                signer
+                    .process_request(heartbeat(second.signer_state.clone()))
+                    .await
+                    .unwrap();
+            }
+            let retry = signer.process_request(req).await.unwrap();
+            assert_eq!(retry.raw, first.raw);
+            assert_eq!(
+                signed_node_state(&retry.signer_state),
+                signed_node_state(&second.signer_state)
+            );
+            assert_eq!(fee_spent(&signer), 500_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_charged_transaction_can_retry_at_the_limit() {
+        use lightning_signer::bitcoin::Amount;
+        let (signer, _) = limited_signer();
+        let psbt = withdrawal_psbt(&signer);
+        let request = |psbt| HsmRequest {
+            raw: withdrawal(psbt).as_vec(),
+            ..Default::default()
+        };
+        let first = signer.process_request(request(psbt.clone())).await.unwrap();
+        assert_eq!(fee_spent(&signer), 250_000);
+        let retry = signer.process_request(request(psbt.clone())).await.unwrap();
+        assert_eq!(first.raw, retry.raw);
+        assert_eq!(
+            signed_node_state(&first.signer_state),
+            signed_node_state(&retry.signer_state)
+        );
+
+        let mut changed_fee = psbt.clone();
+        changed_fee.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(50_000);
+        let mut other = psbt.clone();
+        other.unsigned_tx.input[0].previous_output.vout = 1;
+        let mut replacement = psbt.clone();
+        replacement.unsigned_tx.output[0].value = Amount::from_sat(50_249);
+        for rejected in [changed_fee, other, replacement] {
+            let error = signer.process_request(request(rejected)).await.unwrap_err();
+            assert!(
+                matches!(error, crate::signer::Error::FeeBudget(_)),
+                "{error}"
+            );
+            assert_eq!(fee_spent(&signer), 250_000);
+        }
+
+        // A receipt cannot substitute for a current destination approval.
+        #[cfg(not(feature = "permissive"))]
+        {
+            use lightning_signer::bitcoin::{Address, ScriptBuf};
+            let address = Address::p2wsh(&ScriptBuf::new(), signer.network);
+            signer
+                .handler()
+                .unwrap()
+                .node()
+                .remove_allowlist(&[address.to_string()])
+                .unwrap();
+            let err = signer.process_request(request(psbt)).await.unwrap_err();
+            assert!(matches!(err, crate::signer::Error::Other(_)), "{err}");
+            assert_eq!(fee_spent(&signer), 250_000);
+        }
+    }
+
+    #[test]
+    fn fee_proposal_accepts_only_the_buckets_covered_by_its_margin() {
+        let edge = 1_800_000_000;
+        let margin = FEE_BUCKET_MARGIN_SECS;
+        for interval in [300, 3600] {
+            let before = edge - interval;
+            let after = edge + interval;
+            for (proposed, first, end) in [
+                (edge - margin - 1, before, edge),
+                (edge - margin, before, after),
+                (edge + margin - 1, before, after),
+                (edge + margin, edge, after),
+            ] {
+                for now in [first - 1, first, end - 1, end] {
+                    let mut fees = WalletFees {
+                        control: VelocityControl::new_with_intervals(250_000, interval as u32, 12),
+                        history: FeeHistory::default(),
+                    };
+                    let accepted = fees.advance(proposed, now).is_ok();
+                    assert_eq!(
+                        accepted,
+                        (first..end).contains(&now),
+                        "proposal {proposed}, clock {now}"
+                    );
+                    assert_eq!(
+                        fees.control.start_sec,
+                        if accepted { end - interval } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_time_never_releases_fees_before_local_vls() {
+        use lightning_signer::util::velocity::{VelocityControlIntervalType, VelocityControlSpec};
+        for interval_type in [
+            VelocityControlIntervalType::Hourly,
+            VelocityControlIntervalType::Daily,
+        ] {
+            let mut local = VelocityControl::new(VelocityControlSpec {
+                limit_msat: 1_000_000,
+                interval_type,
+            });
+            let interval = u64::from(local.bucket_interval);
+            let start = 1_800_000_000;
+            // Include an existing charge from a snapshot without receipts.
+            assert!(local.insert(start, 100_000));
+            let mut shared = WalletFees {
+                control: local.clone(),
+                history: FeeHistory::default(),
+            };
+            for i in 1..=3 * local.buckets.len() as u64 {
+                let edge = start + i * interval;
+                for now in [
+                    edge - 1,
+                    edge,
+                    edge + FEE_BUCKET_MARGIN_SECS,
+                    edge + 2 * FEE_BUCKET_MARGIN_SECS,
+                ] {
+                    let local_start = now - now % interval;
+                    for proposed in [
+                        local_start - FEE_BUCKET_MARGIN_SECS,
+                        local_start + interval / 2,
+                        now + FEE_BUCKET_MARGIN_SECS,
+                        now - FEE_BUCKET_MARGIN_SECS,
+                        now,
+                        0,
+                    ] {
+                        shared.advance(proposed, now).unwrap();
+                        assert!(shared.control.insert(shared.control.start_sec, 1_000));
+                        assert!(local.insert(now, 1_000));
+                        assert!(shared.control.velocity() >= local.velocity());
+                    }
+                }
+                // Once both ends of the clock range are clear of a boundary,
+                // the previous expiring amount must have been released.
+                assert_eq!(shared.history.expiring_msat, 0);
+            }
+            shared
+                .advance(start + 10 * 86400, start + 10 * 86400)
+                .unwrap();
+            assert_eq!(shared.control.velocity(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_clock_skew_cannot_buy_more_allowance() {
+        use std::time::Duration;
+        let (signer, clock) = limited_signer();
+        let mut psbt = withdrawal_psbt(&signer);
+        let request = |psbt, time| HsmRequest {
+            raw: withdrawal(psbt).as_vec(),
+            fee_time_sec: time,
+            ..Default::default()
+        };
+        let start = 1_800_000_000;
+        clock.set(Duration::from_secs(start));
+        // Even the earliest accepted proposal must charge in the current bucket.
+        let first = signer
+            .process_request(request(psbt.clone(), start - FEE_BUCKET_MARGIN_SECS))
+            .await
+            .unwrap();
+        psbt.unsigned_tx.input[0].previous_output.vout = 2;
+        let expiry = start + 3600;
+        clock.set(Duration::from_secs(expiry - 1));
+        for time in [
+            0,
+            expiry - 1,
+            expiry - 1 + FEE_BUCKET_MARGIN_SECS,
+            expiry + 3600,
+            start,
+            u64::MAX,
+        ] {
+            let error = signer
+                .process_request(request(psbt.clone(), time))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::signer::Error::FeeBudget(_)),
+                "{time}: {error}"
+            );
+            assert_eq!(fee_spent(&signer), 250_000);
+        }
+        let snapshot = signer.process_request(heartbeat(vec![])).await.unwrap();
+        assert_eq!(
+            signed_node_state(&first.signer_state),
+            signed_node_state(&snapshot.signer_state)
+        );
+
+        // The proposal now excludes the previous bucket. The next
+        // transaction can use the full budget.
+        clock.set(Duration::from_secs(expiry));
+        signer
+            .process_request(request(psbt, expiry + FEE_BUCKET_MARGIN_SECS))
+            .await
+            .unwrap();
+        assert_eq!(fee_spent(&signer), 250_000);
+        let state = signer.state.lock().unwrap();
+        let history = state.wallet_fees(&signer.id).unwrap();
+        assert_eq!(history["receipts"].as_object().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn expiring_fees_survive_a_restart_and_are_released_once() {
+        use lightning_signer::bitcoin::Amount;
+        use std::time::Duration;
+        let (signer, clock) = limited_signer();
+        let start = 1_800_000_000;
+        let expiry = start + 3600;
+        let psbt = withdrawal_psbt(&signer);
+        let request = |vout, fee_sat: u64, time| {
+            let mut psbt = psbt.clone();
+            psbt.unsigned_tx.input[0].previous_output.vout = vout;
+            psbt.unsigned_tx.output[0].value = Amount::from_sat(50_250 - fee_sat);
+            HsmRequest {
+                raw: withdrawal(psbt).as_vec(),
+                fee_time_sec: time,
+                ..Default::default()
+            }
+        };
+        clock.set(Duration::from_secs(start));
+        signer
+            .process_request(request(1, 200, start))
+            .await
+            .unwrap();
+        clock.set(Duration::from_secs(expiry - 1));
+        let snapshot = signer
+            .process_request(request(2, 50, expiry - 1))
+            .await
+            .unwrap();
+        let (restarted, clock) = limited_signer();
+        clock.set(Duration::from_secs(expiry - 1));
+        restarted
+            .process_request(heartbeat(snapshot.signer_state))
+            .await
+            .unwrap();
+        restarted
+            .process_request(request(1, 200, expiry - 1))
+            .await
+            .unwrap();
+        assert!(restarted
+            .process_request(request(3, 1, expiry - 1))
+            .await
+            .is_err());
+        assert_eq!(fee_spent(&restarted), 250_000);
+
+        clock.set(Duration::from_secs(expiry + FEE_BUCKET_MARGIN_SECS));
+        restarted
+            .process_request(request(3, 200, expiry + FEE_BUCKET_MARGIN_SECS))
+            .await
+            .unwrap();
+        assert_eq!(fee_spent(&restarted), 250_000);
+        assert!(restarted
+            .process_request(request(4, 1, expiry + FEE_BUCKET_MARGIN_SECS))
+            .await
+            .is_err());
+    }
+
+    fn recovery_signer(mode: StateSignatureMode, allow_override: bool) -> Signer {
+        limited_signer_with_config(SignerConfig {
+            state_signature_mode: mode,
+            state_signature_override: allow_override.then(|| StateSignatureOverrideConfig {
+                ack: STATE_SIGNATURE_OVERRIDE_ACK.to_string(),
+                note: None,
+            }),
+            ..Default::default()
+        })
+        .0
+    }
+
+    #[tokio::test]
+    async fn unverified_wallet_receipts_do_not_block_recovery_or_grant_credit() {
+        use StateSignatureMode::{Hard, Off, Soft};
+        let (signer, _) = limited_signer();
+        let req = HsmRequest {
+            raw: withdrawal(withdrawal_psbt(&signer)).as_vec(),
+            ..Default::default()
+        };
+        let snapshot = signer
+            .process_request(req.clone())
+            .await
+            .unwrap()
+            .signer_state;
+        for (mode, allow_override, missing) in [
+            (Soft, false, true),
+            (Off, false, false),
+            (Off, false, true),
+            (Hard, true, false),
+            (Hard, true, true),
+            (Soft, true, false),
+        ] {
+            let mut entries = snapshot.clone();
+            let node = entries
+                .iter_mut()
+                .find(|e| e.key.starts_with("nodestates/"))
+                .unwrap();
+            if missing {
+                node.signature.clear();
+            } else {
+                node.signature[0] ^= 1;
+            }
+            let recovering = recovery_signer(mode, allow_override);
+            let reply = recovering
+                .process_request(heartbeat(entries))
+                .await
+                .unwrap();
+            assert_eq!(
+                recovering.current_mode(),
+                if mode == Soft { Hard } else { mode }
+            );
+            assert_eq!(fee_spent(&recovering), 250_000);
+            if missing {
+                let repaired = signed_node_state(&reply.signer_state);
+                recovering.verify_state_entry_signature(repaired).unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&repaired.value).unwrap();
+                assert!(value.get("wallet_fees").is_none());
+            }
+            // Neither migration nor a later request without an incoming
+            // delta may turn an unverified receipt into a free retry.
+            let error = recovering.process_request(req.clone()).await.unwrap_err();
+            assert!(
+                matches!(error, crate::signer::Error::FeeBudget(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains("cumulative"), "{error}");
+            assert_eq!(fee_spent(&recovering), 250_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_receipt_credit_depends_on_the_node_entry_alone() {
+        use StateSignatureMode::{Hard, Off, Soft};
+        let (signer, _) = limited_signer();
+        let req = HsmRequest {
+            raw: withdrawal(withdrawal_psbt(&signer)).as_vec(),
+            ..Default::default()
+        };
+        let first = signer.process_request(req.clone()).await.unwrap();
+        for (mode, allow_override) in [(Soft, false), (Hard, true), (Off, false)] {
+            let mut entries = first.signer_state.clone();
+            if allow_override {
+                // Invalidating a different entry must not discard valid receipts.
+                entries
+                    .iter_mut()
+                    .find(|e| e.key.starts_with("trackers/"))
+                    .unwrap()
+                    .signature[0] ^= 1;
+            }
+            let recovering = recovery_signer(mode, allow_override);
+            recovering
+                .process_request(heartbeat(entries))
+                .await
+                .unwrap();
+            let result = recovering.process_request(req.clone()).await;
+            if mode == Off {
+                // Off never verifies the incoming signature, even a valid one.
+                assert!(matches!(result, Err(crate::signer::Error::FeeBudget(_))));
+            } else {
+                assert_eq!(result.unwrap().raw, first.raw);
+            }
+            assert_eq!(fee_spent(&recovering), 250_000);
+        }
+    }
+
+    async fn run_wallet_sequence(
+        time: u64,
+        initial: &[SignerStateEntry],
+        near_boundary: &HsmRequest,
+        within_bucket: &HsmRequest,
+    ) -> (Arc<MemoryDeviceStorage>, [HsmResponse; 3]) {
+        use lightning_signer::util::clock::ManualClock;
+        use std::time::Duration;
+        let store = Arc::new(MemoryDeviceStorage::default());
+        let mut signer = open_signer(store.clone());
+        let clock = Arc::new(ManualClock::new(Duration::from_secs(time)));
+        signer.services.clock = clock.clone();
+        signer
+            .process_request(heartbeat(initial.to_vec()))
+            .await
+            .unwrap();
+
+        // Both sides of the boundary must retain the old charge.
+        let held = signer.process_request(near_boundary.clone()).await.unwrap();
+        let node = signer.handler().unwrap().node().clone();
+        assert!(node.get_state().invoices.is_empty());
+        assert_eq!(fee_spent(&signer), 500_000);
+        let retry = signer.process_request(near_boundary.clone()).await.unwrap();
+        assert_eq!(fee_spent(&signer), 500_000);
+
+        // The next proposal retires the oldest fee and adds a new one.
+        clock.set(Duration::from_secs(time.max(within_bucket.fee_time_sec)));
+        let released = signer.process_request(within_bucket.clone()).await.unwrap();
+        assert_eq!(fee_spent(&signer), 500_000);
+        (store, [held, retry, released])
+    }
+
+    #[tokio::test]
+    async fn independent_signers_across_a_fee_bucket_boundary() {
+        use lightning_signer::util::clock::ManualClock;
+        use std::time::Duration;
+
+        let (mut bootstrap, node) = fixture();
+        let control = node.get_state().fee_velocity_control.clone();
+        let interval = u64::from(control.bucket_interval);
+        let boundary = 1_800_000_000 / interval * interval;
+        let psbt = withdrawal_psbt(&bootstrap);
+        let request = |vout, fee_time_sec| {
+            let mut psbt = psbt.clone();
+            psbt.unsigned_tx.input[0].previous_output.vout = vout;
+            HsmRequest {
+                raw: withdrawal(psbt).as_vec(),
+                fee_time_sec,
+                ..Default::default()
+            }
+        };
+
+        // Start with a signed charge due to expire at the boundary.
+        let start = boundary - interval * control.buckets.len() as u64 + interval / 2;
+        bootstrap.services.clock = Arc::new(ManualClock::new(Duration::from_secs(start)));
+        let initial = bootstrap.process_request(request(1, start)).await.unwrap();
+        // The same pending invoice is valid on the early signer and
+        // expired on the delayed signer. It must not affect the withdrawal.
+        let (payment, hash) = amountless_payment_at(Duration::from_secs(boundary - 120));
+        let pending = super::super::request_context_tests::signed_pay(&bootstrap, &payment);
+        let mut near_boundary = request(2, boundary - 2);
+        near_boundary.requests.push(pending.clone());
+        let within_bucket = request(3, boundary + interval / 2);
+        let run =
+            |time| run_wallet_sequence(time, &initial.signer_state, &near_boundary, &within_bucket);
+        let (_, early) = run(boundary - 2).await;
+        let (same_store, same) = run(boundary).await;
+        let (late_store, late) = run(boundary + interval - 1).await;
+        // Empty request snapshots cause the signer to return every signed
+        // entry. Compare the raw replies, values, versions and signatures.
+        assert_eq!(early, same);
+        assert_eq!(early, late);
+
+        // Merge the replies as the plugin would and restart both signers
+        // against the winning snapshot with their own watermarks.
+        let mut winner = crate::persist::State::from(initial.signer_state);
+        for (first, other) in early.into_iter().zip(late) {
+            winner.merge(&first.signer_state.into()).unwrap();
+            winner.merge(&other.signer_state.into()).unwrap();
+        }
+        let snapshot = heartbeat(winner.into());
+        for store in [same_store, late_store] {
+            open_signer(store)
+                .process_request(snapshot.clone())
+                .await
+                .unwrap();
+        }
+
+        // Preapproval still processes the same authenticated payment.
+        bootstrap.services.clock = Arc::new(ManualClock::new(Duration::from_secs(boundary - 2)));
+        bootstrap
+            .process_request(HsmRequest {
+                raw: vls_protocol::msgs::PreapproveInvoice {
+                    invstring: vls_protocol::serde_bolt::WireString(payment.bolt11.into_bytes()),
+                }
+                .as_vec(),
+                requests: vec![pending],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            bootstrap.handler().unwrap().node().get_state().invoices[&hash].amount_msat,
+            2_000_000
+        );
     }
 
     #[tokio::test]
@@ -1168,7 +1940,6 @@ mod tests {
 
     #[test]
     fn close_disguised_as_sign_commitment_uses_close_cap() {
-        use lightning_signer::bitcoin::psbt::Psbt;
         let (_, node, context) = channel_fixture();
         let tx = tx(949_999); // 50,001 sat: within commitment cap, outside close cap.
         let message = Message::SignCommitmentTx(vls_protocol::msgs::SignCommitmentTx {
@@ -1246,6 +2017,7 @@ mod tests {
         });
         let error = signer
             .process_request(crate::pb::HsmRequest {
+                fee_time_sec: 0,
                 request_id: 1,
                 context: None,
                 raw: message.inner().as_vec(),

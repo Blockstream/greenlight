@@ -14,7 +14,7 @@ use log::{debug, info, trace, warn};
 use std::collections;
 use std::sync::{
     atomic::{AtomicU32, AtomicUsize, Ordering},
-    Arc, Mutex as SyncMutex, Once, Weak,
+    Arc, Mutex as SyncMutex, Once, OnceLock, Weak,
 };
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::time::{Duration, Instant};
@@ -73,6 +73,9 @@ pub struct Request {
     pub request: pb::HsmRequest,
     pub response: mpsc::Sender<pb::HsmResponse>,
     pub start_time: tokio::time::Instant,
+    // Shared by the backlog and every broadcast clone. A request may wait
+    // for a signer for a long time, so sample on first delivery.
+    fee_time: Arc<OnceLock<std::time::SystemTime>>,
 }
 
 impl Stage {
@@ -105,6 +108,7 @@ impl Stage {
             request,
             response,
             start_time: tokio::time::Instant::now(),
+            fee_time: Arc::default(),
         };
 
         requests.insert(r.request.request_id, r.clone());
@@ -234,6 +238,7 @@ impl Stage {
         let request_id = 1 + self.probe_counter.fetch_add(1, Ordering::Relaxed) % PROBE_ID_RANGE;
         trace!("Probing signer presence with request_id={}", request_id);
         let req = pb::HsmRequest {
+            fee_time_sec: 0,
             request_id,
             context: None,
             raw: vls_protocol::msgs::GetHeartbeat {}.as_vec(),
@@ -377,16 +382,20 @@ pub struct StageStream {
 
 impl StageStream {
     pub async fn next(&mut self) -> Result<Request, Error> {
-        if self.backlog.len() > 0 {
-            let req = self.backlog[0].clone();
-            self.backlog.remove(0);
-            Ok(req)
+        let mut req = if self.backlog.is_empty() {
+            self.bcast
+                .recv()
+                .await
+                .map_err(|e| anyhow!("error waiting for more requests: {e:?}"))?
         } else {
-            match self.bcast.recv().await {
-                Ok(r) => Ok(r),
-                Err(e) => Err(anyhow!("error waiting for more requests: {:?}", e)),
-            }
-        }
+            self.backlog.remove(0)
+        };
+        req.request.fee_time_sec = req
+            .fee_time
+            .get_or_init(std::time::SystemTime::now)
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        Ok(req)
     }
 }
 
@@ -414,6 +423,7 @@ mod test {
             responses.push(
                 stage
                     .send(pb::HsmRequest {
+                        fee_time_sec: 0,
                         request_id: i,
                         context: None,
                         raw: vec![],
@@ -470,6 +480,7 @@ mod test {
             responses.push(
                 stage
                     .send(pb::HsmRequest {
+                        fee_time_sec: 0,
                         request_id: i,
                         context: None,
                         raw: vec![],
@@ -499,6 +510,7 @@ mod test {
         let stage = Stage::new();
         stage
             .send(pb::HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: vec![0, 34, 0, 0, 0, 0, 0, 0, 0, 1],
@@ -515,6 +527,7 @@ mod test {
         let stage = Stage::new();
         stage
             .send(pb::HsmRequest {
+                fee_time_sec: 0,
                 request_id: 0,
                 context: None,
                 raw: vec![0, 27, 0, 0, 0, 0, 0, 0, 0, 1],
@@ -529,12 +542,28 @@ mod test {
 
     fn req(request_id: u32, raw: Vec<u8>) -> pb::HsmRequest {
         pb::HsmRequest {
+            fee_time_sec: 0,
             request_id,
             context: None,
             raw,
             signer_state: vec![],
             requests: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn fee_time_is_shared_by_live_and_backlogged_requests() {
+        let stage = Stage::new();
+        let mut live = stage.mystream().await;
+        let mut request = req(1, vec![]);
+        request.fee_time_sec = u64::MAX;
+        let _response = stage.send(request).await.unwrap();
+        let mut backlog = stage.mystream().await;
+        assert!(backlog.backlog[0].fee_time.get().is_none());
+        let sent = live.next().await.unwrap().request;
+        assert!(backlog.backlog[0].fee_time.get().is_some());
+        assert!((1..u64::MAX).contains(&sent.fee_time_sec));
+        assert_eq!(sent, backlog.next().await.unwrap().request);
     }
 
     fn reply(request_id: u32) -> pb::HsmResponse {

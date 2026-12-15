@@ -77,16 +77,16 @@ least as new as the state attached to a request, so this is safe.
 
 ### Multiple signers
 
-Run one active signing device per node when using a watermark. If a phone
-and desktop sign concurrently, both receive each request. The node uses
-the first response and merges state from both signers by key.
+A node can have several signers connected at the same time, for example
+on a phone and a desktop. Each signer keeps its own device storage and
+watermark. Every connected signer receives each request. The node uses
+the first successful response and merges signed state from all signers
+key by key.
 
-Two signers can produce different values at the same version. The node
-keeps the first value it stored, and a running signer keeps the value it
-already holds at that version. Different signatures over the same value
-do not cause a conflict. After restart, the device whose value the node
-did not keep can refuse the snapshot. See
-[When legitimate state is refused](#when-legitimate-state-is-refused).
+Signers running the same version with the same policy should produce
+identical state when they start from the same snapshot and process the
+same sequence of requests. If one signer misses an update, it can catch
+up when a later request carries a higher version of the entry.
 
 ## Protecting the state
 
@@ -258,9 +258,10 @@ The watermark can also refuse state that nobody tampered with:
  - The signer saves the watermark and sends its response, but the
    response is lost before the node stores the new state. If the signer
    process then restarts, its watermark is ahead of the node.
- - Two devices change the same entry starting from the same version.
-   The device whose change the node did not keep now has a watermark
-   that conflicts with the node.
+ - If two signers process different requests from the same starting
+   state, they may write different values for the same key and version.
+   The node keeps the first value it stores. On restart, a signer that
+   recorded the other value refuses the conflicting snapshot.
 
 The signer cannot distinguish these cases from an attack. Restart can
 succeed once the node supplies state that satisfies the watermark. For
