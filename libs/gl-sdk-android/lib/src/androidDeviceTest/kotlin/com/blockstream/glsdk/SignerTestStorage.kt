@@ -1,14 +1,13 @@
 package com.blockstream.glsdk
 
 import androidx.test.platform.app.InstrumentationRegistry
-import java.nio.file.Files
+import org.junit.rules.TemporaryFolder
 
-internal fun signerStoragePath(): String =
-    Files.createTempDirectory(
-        InstrumentationRegistry.getInstrumentation().targetContext.filesDir.toPath(),
-        "glsdk-signer-",
-    ).toString()
+internal fun signerTestStorage(): TemporaryFolder = TemporaryFolder.builder()
+    .parentFolder(InstrumentationRegistry.getInstrumentation().targetContext.filesDir)
+    .assureDeletion()
+    .build()
 
-internal fun signerConfig(): Config = Config().withSignerConfig(
-    SignerConfig(StateSignatureMode.HARD, signerStoragePath()),
+internal fun TemporaryFolder.signerConfig(): Config = Config().withSignerConfig(
+    SignerConfig(StateSignatureMode.HARD, root.absolutePath),
 )

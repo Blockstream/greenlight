@@ -94,15 +94,19 @@ describe('NodeEventStream (integration)', () => {
     const mnemonic2 = bip39.entropyToMnemonic(crypto.randomBytes(16).toString('hex'));
     const signer2 = new Signer(mnemonic2, signerStoragePath());
     const handle2 = await signer2.start();
-    const credentials2 = await scheduler.register(signer2);
-    let node2 = new Node(credentials2);
-    const stream: NodeEventStream = await node2.streamNodeEvents();
-    await node2.stop();
-    const result = await stream.next();
-    expect(result).toBeNull();
-    node2 = new Node(credentials2);
-    handle2.stop()
-    await node2.stop();
+    let node2: Node | undefined;
+    try {
+      const credentials2 = await scheduler.register(signer2);
+      node2 = new Node(credentials2);
+      const stream: NodeEventStream = await node2.streamNodeEvents();
+      await node2.stop();
+      node2 = undefined;
+      const result = await stream.next();
+      expect(result).toBeNull();
+    } finally {
+      handle2.stop();
+      await node2?.stop();
+    }
   });
 
   it.skip('receives real invoice_paid event', async () => {

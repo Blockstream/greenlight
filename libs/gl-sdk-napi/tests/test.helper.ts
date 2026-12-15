@@ -5,7 +5,17 @@ import * as crypto from 'crypto';
 import * as bip39 from 'bip39';
 import { Credentials, Scheduler, Signer, Node, Handle } from '../index.js';
 
-export const signerStoragePath = () => fs.mkdtempSync(join(tmpdir(), 'glsdk-signer-'));
+// Signers created in beforeAll share their storage across tests in the file.
+let storageRoot: string | undefined;
+
+export function signerStoragePath(): string {
+  storageRoot ??= fs.mkdtempSync(join(tmpdir(), 'glsdk-signers-'));
+  return fs.mkdtempSync(join(storageRoot, 'signer-'));
+}
+
+afterAll(() => {
+  if (storageRoot) fs.rmSync(storageRoot, { recursive: true, force: true });
+});
 
 export const lspInfo = () => ({
   rpcSocket:     process.env.LSP_RPC_SOCKET!,
