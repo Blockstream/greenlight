@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- CLN backup conversion now omits the deprecated anchor bit for zero-fee HTLC anchor channels, including when converting existing signer backups.
 - Validate the `Configure` close address against the signer's network before adding it to the allowlist.
 - Rejected signer requests no longer retain incoming state or changes made during processing. Authorization and VLS handling use a scratch state that is committed only after success.
 
