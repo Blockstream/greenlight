@@ -127,7 +127,7 @@ The mode is part of the signer configuration:
 	use gl_client::signer::{FileDeviceStorage, Signer, SignerConfig, StateSignatureMode};
 	use std::sync::Arc;
 
-	let storage = Arc::new(FileDeviceStorage::new("/path/to/app/device-state")?);
+	let storage = Arc::new(FileDeviceStorage::new("/path/to/data-dir/device-state")?);
 	let signer = Signer::new_with_config(seed, network, creds, SignerConfig {
 	    state_signature_mode: StateSignatureMode::Hard,
 	    device_storage: Some(storage),
@@ -174,7 +174,7 @@ the failed write may still have persisted the marker.
 	signer = glclient.Signer(
 	    seed, network, creds,
 	    state_signature_mode="soft",
-	    device_storage_path="/path/to/app/device-state",
+	    device_storage_path="/path/to/data-dir/device-state",
 	)
 	```
 
@@ -183,7 +183,7 @@ the failed write may still have persisted the marker.
 	```python
 	migration = glsdk.SignerConfig(
 	    state_signature_mode=glsdk.StateSignatureMode.SOFT,
-	    device_storage_path="/path/to/app/device-state",
+	    device_storage_path="/path/to/data-dir/device-state",
 	)
 	config = glsdk.Config().with_signer_config(migration)
 	node = glsdk.NodeBuilder(config).connect(credentials, mnemonic)
@@ -300,6 +300,12 @@ the same storage across restarts. The signer does not start if storage is
 not configured or cannot be read, or if the watermark is invalid. Off mode
 skips both signature verification and the watermark, and needs no
 storage.
+
+For new file-backed signers, use `<data-dir>/device-state`, where
+`<data-dir>` is your application's persistent data directory. Both CLIs
+use this layout. SDKs take the full path to the storage directory.
+If you already use a different path, keep using it so the signer can
+load its existing watermark and migration marker.
 
 | Entry point | Where to supply storage |
 |-------------|-------------------------|
