@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed rune derivation silently dropping invalid restrictions. Unknown rune fields now fail closed except for the missing-field (`!`) and comment (`#`) operators.
 - Validate the `Configure` close address against the signer's network before adding it to the allowlist.
 - Rejected signer requests no longer retain incoming state or changes made during processing. Authorization and VLS handling use a scratch state that is committed only after success.
 

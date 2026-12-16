@@ -2,6 +2,8 @@ use runeauth::{Alternative, Check, Condition, ConditionChecker, Restriction, Run
 use std::fmt::Display;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const RUNE_AUTHCODE_LEN: usize = 32;
+
 /// Represents an entity that can provide restrictions.
 ///
 /// The `Restrictor` trait should be implemented by types that are able to
@@ -36,21 +38,57 @@ impl RuneFactory {
     /// A `Result` containing a `String` representing the carved rune in base64 format.
     /// In the event of any failure during the carving process, returns a `RuneError`.
     pub fn carve<T: Restrictor + Copy>(origin: &Rune, append: &[T]) -> Result<String, RuneError> {
-        let restrictions = append.into_iter().try_fold(Vec::new(), |mut acc, res| {
-            let mut r = res.generate()?;
-            acc.append(&mut r);
-            Ok(acc)
-        })?;
-
-        let mut originc = origin.clone();
-        restrictions.into_iter().for_each(|r| {
-            // Changes are applied in place, as well as returned, so
-            // this is ok.
-            let _ = originc.add_restriction(r);
-        });
-
-        Ok(originc.to_base64())
+        let mut restrictions = Vec::new();
+        for restrictor in append {
+            for restriction in restrictor.generate()? {
+                // Custom restrictors can bypass the text parser.
+                validate_ascii(restriction.encode().as_bytes())?;
+                restrictions.push(restriction);
+            }
+        }
+        Self::apply_restrictions(origin.clone(), restrictions)
     }
+
+    /// Applies restrictions that the caller has already validated as ASCII.
+    pub(crate) fn apply_restrictions(
+        mut rune: Rune,
+        restrictions: Vec<Restriction>,
+    ) -> Result<String, RuneError> {
+        for restriction in restrictions {
+            rune.add_restriction(restriction)?;
+        }
+        Ok(rune.to_base64())
+    }
+}
+
+pub(crate) fn parse_restrictions(
+    restrictions: Vec<Vec<&str>>,
+) -> Result<Vec<Restriction>, RuneError> {
+    restrictions
+        .into_iter()
+        .map(|alts| {
+            let joined = alts.join("|");
+            validate_ascii(joined.as_bytes())?;
+            Restriction::try_from(joined.as_str())
+        })
+        .collect()
+}
+
+pub(crate) fn validate_rune_bytes(rune: &[u8]) -> Result<(), RuneError> {
+    let restrictions = rune
+        .get(RUNE_AUTHCODE_LEN..)
+        .ok_or_else(|| RuneError::ValueError("rune is missing its 32-byte authcode".into()))?;
+    validate_ascii(restrictions)
+}
+
+// runeauth uses byte offsets derived from character counts when parsing restrictions.
+fn validate_ascii(value: &[u8]) -> Result<(), RuneError> {
+    if !value.is_ascii() {
+        return Err(RuneError::ValueError(
+            "rune restrictions must be ASCII".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Predefined rule sets to generate `Restriction`s from.
@@ -193,7 +231,13 @@ impl Check for Context {
                 })?
                 .as_secs()
                 .to_string(),
-            _ => String::new(), // If we don't know the field we can not set it!
+            // An absent field is distinct from a field with an empty value.
+            field => {
+                return match alt.get_condition() {
+                    Condition::Missing | Condition::Comment => Ok(()),
+                    _ => Err(RuneError::InvalidField(field.to_owned())),
+                }
+            }
         };
         ConditionChecker { value }.check_alternative(alt)
     }
@@ -205,6 +249,96 @@ mod tests {
     use base64::{engine::general_purpose, Engine as _};
     use runeauth::{Alternative, Condition, Restriction, Rune};
     use std::time::SystemTime;
+
+    #[test]
+    fn test_rune_bytes_validate_restrictions_after_the_binary_authcode() {
+        use super::{validate_rune_bytes, RUNE_AUTHCODE_LEN};
+
+        let mut rune = vec![0xff; RUNE_AUTHCODE_LEN];
+        let err = validate_rune_bytes(&rune[..RUNE_AUTHCODE_LEN - 1]).unwrap_err();
+        assert_eq!(err.to_string(), "rune is missing its 32-byte authcode");
+        assert!(validate_rune_bytes(&rune).is_ok());
+
+        rune.extend_from_slice(b"method=getinfo");
+        assert!(validate_rune_bytes(&rune).is_ok());
+        rune.extend_from_slice("&method=café".as_bytes());
+        let err = validate_rune_bytes(&rune).unwrap_err();
+        assert_eq!(err.to_string(), "rune restrictions must be ASCII");
+    }
+
+    #[test]
+    fn test_unknown_fields_are_missing() {
+        use runeauth::Check;
+
+        let ctx = Context {
+            method: "getinfo".into(),
+            pubkey: String::new(),
+            time: SystemTime::now(),
+            unique_id: String::new(),
+        };
+        for clause in [
+            "unknown/value",
+            "unknown{z",
+            "unknown=",
+            "unknown^",
+            "unknown$",
+            "unknown~",
+            "unknown<1",
+            "unknown>1",
+            "unknown}a",
+            "unknown!",
+            "unknown#note",
+        ] {
+            let restriction = Restriction::try_from(clause).unwrap();
+            assert_eq!(
+                ctx.check_alternative(&restriction.alternatives[0]).is_ok(),
+                matches!(clause, "unknown!" | "unknown#note"),
+                "{clause}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unknown_field_allows_matching_alternative() {
+        let restriction = Restriction::try_from("unknown/value|method=getinfo").unwrap();
+        let mut ctx = Context {
+            method: "getinfo".into(),
+            pubkey: String::new(),
+            time: SystemTime::now(),
+            unique_id: String::new(),
+        };
+        assert!(restriction.test(ctx.clone()).is_ok());
+
+        ctx.method = "pay".into();
+        assert!(restriction.test(ctx).is_err());
+    }
+
+    #[test]
+    fn test_parse_restrictions_rejects_non_ascii_alternatives() {
+        let restrictions = vec![vec!["method=getinfo", "method=café"]];
+        assert!(matches!(
+            super::parse_restrictions(restrictions),
+            Err(runeauth::RuneError::ValueError(_))
+        ));
+    }
+
+    #[test]
+    fn test_carve_rejects_non_ascii_restrictions() {
+        use super::Restrictor;
+
+        #[derive(Clone, Copy)]
+        struct NonAscii;
+
+        impl Restrictor for NonAscii {
+            fn generate(self) -> Result<Vec<Restriction>, runeauth::RuneError> {
+                let alt = super::alternative("method", Condition::Equal, "café")?;
+                Ok(vec![Restriction::new(vec![alt])?])
+            }
+        }
+
+        let master = Rune::new_master_rune(&[0; 32], vec![], None, None).unwrap();
+        assert!(RuneFactory::carve(&master, &[NonAscii]).is_err());
+    }
 
     #[test]
     fn test_carve_readonly_rune() {
