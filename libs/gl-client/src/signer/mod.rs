@@ -11,7 +11,7 @@ use crate::pb::scheduler::{
 use crate::pb::{node_client::NodeClient, Empty, HsmRequest, HsmRequestContext, HsmResponse};
 use crate::pb::{PendingRequest, SignerStateEntry};
 use crate::persist::PEER_PREFIX;
-use crate::runes;
+use crate::runes::{self, RuneFactory};
 use crate::signer::resolve::Resolver;
 use crate::tls::TlsConfig;
 use crate::{node, node::Client};
@@ -79,7 +79,6 @@ mod splice_policy;
 const VERSION: &str = "v26.06";
 const GITHASH: &str = env!("GIT_HASH");
 const RUNE_VERSION: &str = "gl0";
-const RUNE_AUTHCODE_LEN: usize = 32;
 // This is the same derivation key that is used by core lightning itself.
 const RUNE_DERIVATION_SECRET: &str = "gl-commando";
 const STATE_DERIVATION_SECRET: &str = "greenlight/state-signing/v1";
@@ -735,7 +734,7 @@ impl Signer {
     /// Verifies that the public key of the request and the signers rune version
     /// match the corresponding restrictions of the rune.
     fn verify_rune(&self, request: crate::pb::PendingRequest) -> Result<(), anyhow::Error> {
-        validate_rune_bytes(&request.rune)?;
+        runes::validate_rune_bytes(&request.rune)?;
         let rune64 = general_purpose::URL_SAFE.encode(request.rune);
         let rune = Rune::from_base64(&rune64)?;
 
@@ -1759,41 +1758,20 @@ impl Signer {
         rune: Option<&str>,
         restrictions: Vec<Vec<&str>>,
     ) -> Result<String, anyhow::Error> {
-        anyhow::ensure!(
-            restrictions.iter().flatten().all(|alt| alt.is_ascii()),
-            "rune restrictions must be ASCII"
-        );
-
+        let restrictions = runes::parse_restrictions(restrictions)?;
         if let Some(rune) = rune {
-            // We got a rune, add restrictions to it!
-            validate_rune_bytes(&general_purpose::URL_SAFE.decode(rune)?)?;
-            let mut rune: Rune = Rune::from_base64(rune)?;
-            restrictions.into_iter().for_each(|alts| {
-                let joined = alts.join("|");
-                _ = rune.add_restriction(joined.as_str())
-            });
-            return Ok(rune.to_base64());
-        } else {
-            let res: Vec<Restriction> = restrictions
-                .into_iter()
-                .map(|alts| {
-                    let joined = alts.join("|");
-                    Restriction::try_from(joined.as_str())
-                })
-                .collect::<Result<Vec<Restriction>, RuneError>>()?;
-
-            // Check that at least one restriction has a `pubkey` field set.
-            let has_pubkey_field = res.iter().any(|r: &Restriction| {
-                r.alternatives
-                    .iter()
-                    .any(|a| a.get_field() == *"pubkey" && a.get_condition() == Condition::Equal)
-            });
-            if !has_pubkey_field {
-                return Err(anyhow!("Missing a restriction on the pubkey"));
-            }
-
-            Ok(self.mint_rune(res)?)
+            runes::validate_rune_bytes(&general_purpose::URL_SAFE.decode(rune)?)?;
+            let parent = Rune::from_base64(rune)?;
+            return Ok(RuneFactory::apply_restrictions(parent, restrictions)?);
         }
+
+        let has_pubkey = restrictions.iter().any(|r| {
+            r.alternatives
+                .iter()
+                .any(|a| a.get_field() == "pubkey" && a.get_condition() == Condition::Equal)
+        });
+        anyhow::ensure!(has_pubkey, "Missing a restriction on the pubkey");
+        Ok(self.mint_rune(restrictions)?)
     }
 
     fn mint_rune(&self, restrictions: Vec<Restriction>) -> Result<String, RuneError> {
@@ -1807,15 +1785,6 @@ impl Signer {
         )?;
         Ok(rune.to_base64())
     }
-}
-
-fn validate_rune_bytes(rune: &[u8]) -> Result<()> {
-    let restrictions = rune
-        .get(RUNE_AUTHCODE_LEN..)
-        .ok_or_else(|| anyhow!("rune is missing its 32-byte authcode"))?;
-    // runeauth uses byte offsets derived from character counts when parsing restrictions.
-    anyhow::ensure!(restrictions.is_ascii(), "rune restrictions must be ASCII");
-    Ok(())
 }
 
 fn payment_invoice(request: &model::Request) -> Option<(&str, Option<u64>)> {
@@ -3210,6 +3179,23 @@ mod tests {
     }
 
     #[test]
+    fn test_mint_and_carve_produce_identical_runes() {
+        let signer = mk_signer(StateSignatureMode::Hard);
+        let pubkey = vec!["pubkey=000000"];
+        let methods = vec!["method^Get", "method^List"];
+        let minted = signer
+            .create_rune(None, vec![pubkey.clone(), methods.clone()])
+            .unwrap();
+        let parent = signer.create_rune(None, vec![pubkey]).unwrap();
+        let child = signer.create_rune(Some(&parent), vec![methods]).unwrap();
+        let parent = Rune::from_base64(&parent).unwrap();
+        let carved = RuneFactory::carve(&parent, &[runes::DefRules::ReadOnly]).unwrap();
+
+        assert_eq!(minted, child);
+        assert_eq!(child, carved);
+    }
+
+    #[test]
     fn test_rune_expansion() {
         let signer = Signer::new(
             vec![0u8; 32],
@@ -3227,27 +3213,27 @@ mod tests {
     }
 
     #[test]
-    fn test_rune_bytes_validate_restrictions_after_the_binary_authcode() {
+    fn test_create_rune_rejects_invalid_restrictions() {
         let signer = mk_signer(StateSignatureMode::Hard);
-        let authcode = [0xff; RUNE_AUTHCODE_LEN];
-        assert!(validate_rune_bytes(&authcode[..RUNE_AUTHCODE_LEN - 1]).is_err());
-        assert!(validate_rune_bytes(&authcode).is_ok());
+        let parent = signer
+            .create_rune(None, vec![vec!["pubkey=000000"]])
+            .unwrap();
 
-        let mut rune = authcode.to_vec();
-        rune.extend_from_slice("method=café&pubkey=000000".as_bytes());
-        let encoded = general_purpose::URL_SAFE.encode(&rune);
-        let err = signer
-            .verify_rune(pb::PendingRequest {
-                rune,
-                ..Default::default()
-            })
-            .unwrap_err();
-        assert_eq!(err.to_string(), "rune restrictions must be ASCII");
-        assert!(signer.create_rune(Some(&encoded), vec![]).is_err());
+        for invalid in ["malformed", "method=getinfo&time<100"] {
+            assert!(signer
+                .create_rune(None, vec![vec!["pubkey=000000"], vec![invalid]])
+                .is_err());
+            assert!(signer
+                .create_rune(Some(&parent), vec![vec![invalid]])
+                .is_err());
+            assert!(signer
+                .create_rune(Some(&parent), vec![vec!["method^get"], vec![invalid]])
+                .is_err());
+        }
     }
 
     #[test]
-    fn test_create_rune_rejects_non_ascii_restrictions() {
+    fn test_signer_rejects_non_ascii_restrictions() {
         let signer = mk_signer(StateSignatureMode::Hard);
         let pubkey = vec!["pubkey=000000"];
         let alternatives = vec!["method=café", "method^get"];
@@ -3257,6 +3243,19 @@ mod tests {
 
         let rune = signer.create_rune(None, vec![pubkey]).unwrap();
         assert!(signer.create_rune(Some(&rune), vec![alternatives]).is_err());
+
+        let mut rune = general_purpose::URL_SAFE.decode(rune).unwrap();
+        rune.extend_from_slice("&method=café".as_bytes());
+        let encoded = general_purpose::URL_SAFE.encode(&rune);
+        let err = signer.create_rune(Some(&encoded), vec![]).unwrap_err();
+        assert_eq!(err.to_string(), "rune restrictions must be ASCII");
+        let err = signer
+            .verify_rune(pb::PendingRequest {
+                rune,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "rune restrictions must be ASCII");
     }
 
     #[test]
