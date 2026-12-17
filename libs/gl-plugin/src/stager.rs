@@ -11,7 +11,7 @@ use crate::pb;
 use anyhow::{anyhow, Error};
 use futures::future::{BoxFuture, FutureExt, Shared};
 use log::{debug, info, trace, warn};
-use std::collections;
+use std::collections::{self, hash_map::Entry};
 use std::sync::{
     atomic::{AtomicU32, AtomicUsize, Ordering},
     Arc, Mutex as SyncMutex, Once, Weak,
@@ -96,18 +96,21 @@ impl Stage {
         request: pb::HsmRequest,
     ) -> Result<mpsc::Receiver<pb::HsmResponse>, Error> {
         let mut requests = self.requests.lock().await;
-        let (response, receiver): (
-            mpsc::Sender<pb::HsmResponse>,
-            mpsc::Receiver<pb::HsmResponse>,
-        ) = mpsc::channel(1);
+        let entry = match requests.entry(request.request_id) {
+            Entry::Vacant(entry) => entry,
+            Entry::Occupied(entry) => {
+                anyhow::bail!("HSM request ID {} is already pending", entry.key())
+            }
+        };
+        let (response, receiver) = mpsc::channel(1);
 
         let r = Request {
             request,
             response,
-            start_time: tokio::time::Instant::now(),
+            start_time: Instant::now(),
         };
 
-        requests.insert(r.request.request_id, r.clone());
+        entry.insert(r.clone());
 
         if let Err(_) = self.notify.send(r) {
             warn!("Error notifying hsmd request stream, likely lost connection.");
@@ -241,17 +244,19 @@ impl Stage {
             requests: vec![],
         };
         let replied = match self.send(req).await {
-            Ok(mut rx) => matches!(
-                tokio::time::timeout(PROBE_TIMEOUT, rx.recv()).await,
-                Ok(Some(_))
-            ),
+            Ok(mut rx) => match tokio::time::timeout(PROBE_TIMEOUT, rx.recv()).await {
+                Ok(response) => response.is_some(),
+                Err(_) => {
+                    // Only clean up a probe we successfully staged.
+                    self.requests.lock().await.remove(&request_id);
+                    false
+                }
+            },
             Err(_) => false,
         };
         let presence = if replied {
             Presence::Answering
         } else {
-            // Don't leave the probe behind for a later signer to answer.
-            self.requests.lock().await.remove(&request_id);
             info!(
                 "Signer did not answer a presence probe within {:?}, marking it silent",
                 PROBE_TIMEOUT
@@ -546,6 +551,38 @@ mod test {
         }
     }
 
+    #[tokio::test]
+    async fn duplicate_id_preserves_the_original_request() {
+        let stage = Stage::new();
+        let mut notifications = stage.notify.subscribe();
+        let mut original = stage.send(req(1000, vec![0, 5])).await.unwrap();
+        assert!(stage.send(req(1000, vec![0, 18])).await.is_err());
+
+        assert_eq!(notifications.try_recv().unwrap().request.raw, vec![0, 5]);
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        stage.respond(reply(1000)).await.unwrap();
+        assert_eq!(original.try_recv().unwrap().request_id, 1000);
+
+        // Once the original request is complete, its ID is available again.
+        let mut next = stage.send(req(1000, vec![0, 18])).await.unwrap();
+        stage.respond(reply(1000)).await.unwrap();
+        assert_eq!(next.try_recv().unwrap().request_id, 1000);
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_ids_accept_only_one_request() {
+        let stage = Stage::new();
+        let (first, second) = tokio::join!(
+            stage.send(req(1000, vec![0, 5])),
+            stage.send(req(1000, vec![0, 18])),
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+    }
+
     /// Attach a signer and answer the attach heartbeat (request_id 0,
     /// which is streamed directly and never staged).
     async fn attach_and_answer(stage: &Stage) -> StageStream {
@@ -644,6 +681,17 @@ mod test {
         assert_eq!(stage.check_answering().await, Presence::Silent);
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert!(stage.requests.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_probe_preserves_pending_request() {
+        let stage = Arc::new(Stage::new());
+        let mut original = stage.send(req(1, vec![0, 5])).await.unwrap();
+
+        // The first probe also uses ID 1.
+        assert_eq!(stage.clone().run_probe().await, Presence::Silent);
+        stage.respond(reply(1)).await.unwrap();
+        assert_eq!(original.try_recv().unwrap().request_id, 1);
     }
 
     #[tokio::test(start_paused = true)]
