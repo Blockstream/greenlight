@@ -37,6 +37,7 @@ use self::canonical::{canonical_json_bytes, CanonicalJsonValue};
 const NODE_PREFIX: &str = "nodes";
 const NODE_STATE_PREFIX: &str = "nodestates";
 const CHANNEL_PREFIX: &str = "channels";
+const CHANNEL_TYPE_PREFIX: &str = "channel_types";
 const ALLOWLIST_PREFIX: &str = "allowlists";
 const TRACKER_PREFIX: &str = "trackers";
 pub(crate) const PEER_PREFIX: &str = "peers/";
@@ -139,6 +140,27 @@ pub struct State {
     values: BTreeMap<String, StateEntry>,
 }
 
+pub(crate) fn node_channel_id_hex(
+    local_node_id: &[u8],
+    context: &crate::pb::HsmRequestContext,
+) -> anyhow::Result<String> {
+    let local_node_id = PublicKey::from_slice(local_node_id)
+        .map_err(|e| anyhow!("invalid local node id in signer context: {e}"))?;
+    let peer_id: [u8; 33] = context.node_id.as_slice().try_into().map_err(|_| {
+        anyhow!(
+            "invalid peer id length in HSM context: expected 33 bytes, got {}",
+            context.node_id.len()
+        )
+    })?;
+    if context.dbid == 0 {
+        bail!("channel-scoped HSM context has zero dbid");
+    }
+    let channel_id = ChannelId::new_from_peer_id_and_oid(&peer_id, context.dbid);
+    Ok(hex::encode(
+        vls_persist::model::NodeChannelId::new(&local_node_id, &channel_id).0,
+    ))
+}
+
 impl State {
     fn insert_node(
         &mut self,
@@ -192,10 +214,11 @@ impl State {
         let allowlist_key = format!("{ALLOWLIST_PREFIX}/{key}");
         let tracker_key = format!("{TRACKER_PREFIX}/{key}");
         let channel_prefix = format!("{CHANNEL_PREFIX}/{key}");
+        let type_prefix = format!("{CHANNEL_TYPE_PREFIX}/{key}");
         let channel_keys: Vec<String> = self
             .values
             .keys()
-            .filter(|k| k.starts_with(&channel_prefix))
+            .filter(|k| k.starts_with(&channel_prefix) || k.starts_with(&type_prefix))
             .cloned()
             .collect();
 
@@ -227,6 +250,32 @@ impl State {
     fn delete_channel(&mut self, key: &str) {
         let live_key = format!("{CHANNEL_PREFIX}/{key}");
         self.put_tombstone(&live_key);
+        let type_key = format!("{CHANNEL_TYPE_PREFIX}/{key}");
+        if self.values.contains_key(&type_key) {
+            self.put_tombstone(&type_key);
+        }
+    }
+
+    // VLS rewrites the channel entry on each update. Keep the negotiated
+    // bitmap in its own signed entry so those updates cannot erase it.
+    pub(crate) fn record_channel_type(&mut self, id: &str, features: &[u8]) -> anyhow::Result<()> {
+        let key = format!("{CHANNEL_TYPE_PREFIX}/{id}");
+        let value = serde_json::Value::String(hex::encode(features));
+        if let Some(existing) = self.values.get(&key) {
+            anyhow::ensure!(existing.value == value, "conflicting channel type for {id}");
+            return Ok(());
+        }
+        self.values.insert(key, StateEntry::new(0, value));
+        Ok(())
+    }
+
+    #[cfg(feature = "backup")]
+    pub(crate) fn channel_type(&self, channel_key: &str) -> Option<&serde_json::Value> {
+        let id = channel_key.strip_prefix("channels/")?;
+        self.values
+            .get(&format!("{CHANNEL_TYPE_PREFIX}/{id}"))
+            .filter(|entry| entry.version != TOMBSTONE_VERSION)
+            .map(|entry| &entry.value)
     }
 
     fn update_channel(
@@ -1624,9 +1673,29 @@ mod tests {
         let live_key = format!("{CHANNEL_PREFIX}/abc");
         let mut state = mk_state(vec![(live_key.as_str(), 7, json!({"v": 1}))]);
 
+        state.record_channel_type("abc", &[0x10, 0]).unwrap();
         state.delete_channel("abc");
 
         assert_tombstone(&state, &live_key);
+        assert_tombstone(&state, "channel_types/abc");
+        assert!(state.record_channel_type("abc", &[0x10, 0]).is_err());
+    }
+
+    #[test]
+    fn channel_type_survives_retries_and_channel_only_updates() {
+        let mut state = mk_state(vec![("channels/abc", 1, json!({}))]);
+        state.record_channel_type("abc", &[0x10, 0]).unwrap();
+        state.resign_signatures(|_, _, _| Ok(vec![42])).unwrap();
+        let before = state.sketch();
+        state.record_channel_type("abc", &[0x10, 0]).unwrap();
+        assert!(before.diff_state(&state).values.is_empty());
+        assert!(state.record_channel_type("abc", &[0x40, 0x10, 0]).is_err());
+
+        let update = mk_state(vec![("channels/abc", 2, json!({"height": 1}))]);
+        state.merge(&update).unwrap();
+        let entry = &state.values["channel_types/abc"];
+        assert_eq!(entry.value, json!("1000"));
+        assert_eq!(entry.signature, vec![42]);
     }
 
     #[test]
@@ -1692,7 +1761,9 @@ mod tests {
             (channel_key.as_str(), 5, json!({"c": 1})),
         ]);
 
+        state.record_channel_type("deadbeefcafebabe", &[0x10, 0]).unwrap();
         state.delete_node(node_id).unwrap();
+        assert_tombstone(&state, "channel_types/deadbeefcafebabe");
 
         for (live_key, old_version) in vec![
             (node_key, 1u64),
