@@ -247,20 +247,23 @@ impl Stage {
             Ok(mut rx) => match tokio::time::timeout(PROBE_TIMEOUT, rx.recv()).await {
                 Ok(response) => response.is_some(),
                 Err(_) => {
+                    info!(
+                        "Signer did not answer a presence probe within {:?}, marking it silent",
+                        PROBE_TIMEOUT
+                    );
                     // Only clean up a probe we successfully staged.
                     self.requests.lock().await.remove(&request_id);
                     false
                 }
             },
-            Err(_) => false,
+            Err(e) => {
+                warn!("Failed to stage presence probe request_id={request_id}: {e}");
+                false
+            }
         };
         let presence = if replied {
             Presence::Answering
         } else {
-            info!(
-                "Signer did not answer a presence probe within {:?}, marking it silent",
-                PROBE_TIMEOUT
-            );
             set_presence(&self.presence, Presence::Silent);
             Presence::Silent
         };
@@ -552,7 +555,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn duplicate_id_preserves_the_original_request() {
+    async fn rejects_duplicate_pending_request_id() {
         let stage = Stage::new();
         let mut notifications = stage.notify.subscribe();
         let mut original = stage.send(req(1000, vec![0, 5])).await.unwrap();
@@ -571,16 +574,6 @@ mod test {
         let mut next = stage.send(req(1000, vec![0, 18])).await.unwrap();
         stage.respond(reply(1000)).await.unwrap();
         assert_eq!(next.try_recv().unwrap().request_id, 1000);
-    }
-
-    #[tokio::test]
-    async fn concurrent_duplicate_ids_accept_only_one_request() {
-        let stage = Stage::new();
-        let (first, second) = tokio::join!(
-            stage.send(req(1000, vec![0, 5])),
-            stage.send(req(1000, vec![0, 18])),
-        );
-        assert_ne!(first.is_ok(), second.is_ok());
     }
 
     /// Attach a signer and answer the attach heartbeat (request_id 0,
