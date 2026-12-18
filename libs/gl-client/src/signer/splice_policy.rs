@@ -1,10 +1,7 @@
 use crate::pb::HsmRequestContext;
-use crate::persist::{SpliceOrigin, SplicePhase, SpliceSessionV1, State};
+use crate::persist::{node_channel_id_hex, SpliceOrigin, SplicePhase, SpliceSessionV1, State};
 use crate::psbt::ParsedPsbt;
 use crate::signer::model::Request;
-use anyhow::{anyhow, bail};
-use lightning_signer::bitcoin::secp256k1::PublicKey;
-use lightning_signer::channel::ChannelId;
 use vls_protocol::msgs::{
     CheckOutpoint, LockOutpoint, Message, SetupChannel, SignSpliceTx, SignWithdrawal,
 };
@@ -86,27 +83,6 @@ pub(crate) fn operation(message: &Message) -> Option<SpliceOperation> {
         Message::LockOutpoint(_) => Some(SpliceOperation::LockOutpoint),
         _ => None,
     }
-}
-
-pub(crate) fn node_channel_id_hex(
-    local_node_id: &[u8],
-    context: &HsmRequestContext,
-) -> anyhow::Result<String> {
-    let local_node_id = PublicKey::from_slice(local_node_id)
-        .map_err(|e| anyhow!("invalid local node id in signer context: {e}"))?;
-    let peer_id: [u8; 33] = context.node_id.as_slice().try_into().map_err(|_| {
-        anyhow!(
-            "invalid peer id length in HSM context: expected 33 bytes, got {}",
-            context.node_id.len()
-        )
-    })?;
-    if context.dbid == 0 {
-        bail!("channel-scoped HSM context has zero dbid");
-    }
-    let channel_id = ChannelId::new_from_peer_id_and_oid(&peer_id, context.dbid);
-    Ok(hex::encode(
-        vls_persist::model::NodeChannelId::new(&local_node_id, &channel_id).0,
-    ))
 }
 
 pub(crate) fn classify(
