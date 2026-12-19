@@ -37,6 +37,10 @@ writes again after the configured number of recoverable channel updates. Use it
 when you want the local file to track ongoing signer-state changes more closely,
 at the cost of more frequent disk writes.
 
+Receiving a channel type through state synchronization alone does not trigger a
+snapshot or count toward the periodic update threshold. The next snapshot
+includes the channel type.
+
 If a backup write fails, the signer logs the error and continues. Check signer
 logs when relying on local backups.
 
@@ -87,6 +91,13 @@ The output is a CLN `recoverchannel` request body containing `scb` entries:
 }
 ```
 
+When the signer accepts channel setup, it saves the negotiated channel type
+in a signed `channel_types/<id>` state entry. CLN conversion copies the
+decoded bitmap unchanged, preserving all negotiated features, including
+`option_scid_alias` and `option_zeroconf`. The converter derives the channel
+type from the commitment type only when the entry is absent. It rejects
+invalid hex and bitmaps longer than 65,535 bytes, the SCB length limit.
+
 When VLS counterparty revocation secrets are present in the backup, the
 converted CLN SCB entries include the shachain TLV. If that signer state is
 absent, conversion still emits CLN recovery input without the shachain TLV.
@@ -109,10 +120,10 @@ glcli signer convert-backup \
 
 - CLN conversion assumes current v1 channels where the channel id is derived
   from the funding outpoint.
-- Signer backups store only the commitment type for each channel's features.
-  `convert-backup` reconstructs the base channel type and omits
-  `option_scid_alias` (bit 46) and `option_zeroconf` (bit 50), even if the
-  peers negotiated them.
+- Older snapshots and channels set up by older signers may lack a saved
+  channel type. In that case, `convert-backup` reconstructs the base type
+  from the commitment type. It cannot infer `option_scid_alias` or
+  `option_zeroconf` from that value alone.
 - The CLN shachain TLV is included only when VLS counterparty revocation
   secrets are present in the backup.
 - Missing `peers/{peer_id}` signer-state entries make affected channels

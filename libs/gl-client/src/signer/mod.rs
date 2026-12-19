@@ -1119,6 +1119,19 @@ impl Signer {
 
         let wallet_fee =
             fee_budget::stage_wallet_fee(&msg, root_handler.node()).map_err(Error::FeeBudget)?;
+        // Capture the wire bitmap before VLS reduces it to a commitment type.
+        let channel_type = match (&msg, &req.context) {
+            (vls_protocol::msgs::Message::SetupChannel(setup), Some(context)) => {
+                match crate::persist::node_channel_id_hex(&self.id, context) {
+                    Ok(id) => Some((id, setup.channel_type.0.clone())),
+                    Err(e) => {
+                        warn!("Failed to capture channel type for backup: {e}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let response = match req.context.clone() {
             Some(HsmRequestContext { dbid: 0, .. }) | None => {
                 // This is the main daemon talking to us.
@@ -1171,6 +1184,11 @@ impl Signer {
                     e
                 ))
             })?;
+            if let Some((id, features)) = channel_type {
+                if let Err(e) = state.record_channel_type(&id, &features) {
+                    warn!("Failed to record channel type for backup: {e}");
+                }
+            }
             state
                 .resign_signatures(|key, version, value| {
                     self.sign_state_payload(key, version, value)
@@ -2286,6 +2304,76 @@ mod tests {
             assert!(committed.iter().all(|entry| entry.key != "state/incoming"));
             assert_eq!(signer.current_mode(), StateSignatureMode::Hard);
         }
+    }
+
+    #[tokio::test]
+    async fn setup_channel_signs_the_negotiated_type_only_after_success() {
+        use vls_protocol::model::{Basepoints, PubKey};
+        use vls_protocol::msgs::{NewChannel, SetupChannel};
+        use vls_protocol::serde_bolt::Octets;
+
+        let signer = mk_signer(StateSignatureMode::Hard);
+        let peer = || PubKey(signer.node_id().try_into().unwrap());
+        let mut setup = heartbeat_request(vec![]);
+        setup.context = Some(HsmRequestContext {
+            node_id: signer.node_id(),
+            dbid: 1,
+            ..Default::default()
+        });
+        setup.raw = SetupChannel {
+            is_outbound: true,
+            channel_value: 1_000_000,
+            push_value: 0,
+            funding_txid: "11".repeat(32).parse().unwrap(),
+            funding_txout: 0,
+            to_self_delay: 144,
+            local_shutdown_script: Octets(vec![]),
+            local_shutdown_wallet_index: None,
+            remote_basepoints: Basepoints {
+                revocation: peer(),
+                payment: peer(),
+                htlc: peer(),
+                delayed_payment: peer(),
+            },
+            remote_funding_pubkey: peer(),
+            remote_to_self_delay: 144,
+            remote_shutdown_script: Octets(vec![]),
+            channel_type: Octets(vec![4, 64, 0, 0, 64, 16, 0]),
+        }
+        .as_vec();
+
+        // VLS requires a channel stub before setup.
+        assert!(signer.process_request(setup.clone()).await.is_err());
+        let mut create = heartbeat_request(vec![]);
+        create.raw = NewChannel { peer_id: peer(), dbid: 1 }.as_vec();
+        let created = signer.process_request(create).await.unwrap();
+        assert!(!created
+            .signer_state
+            .iter()
+            .any(|e| e.key.starts_with("channel_types/")));
+        let channel = created
+            .signer_state
+            .iter()
+            .find(|e| e.key.starts_with("channels/"))
+            .unwrap();
+        let key = channel.key.replacen("channels/", "channel_types/", 1);
+
+        let response = signer.process_request(setup).await.unwrap();
+        let entry = response.signer_state.iter().find(|e| e.key == key).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<String>(&entry.value).unwrap(),
+            "04400000401000"
+        );
+        signer.verify_state_entry_signature(entry).unwrap();
+
+        // Another signer can recover the signed entry without seeing SetupChannel.
+        let other = mk_signer(StateSignatureMode::Hard);
+        other
+            .process_request(heartbeat_request(response.signer_state.clone()))
+            .await
+            .unwrap();
+        let synced: Vec<SignerStateEntry> = other.state.lock().unwrap().clone().into();
+        assert!(synced.contains(entry));
     }
 
     #[tokio::test]

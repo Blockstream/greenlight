@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Added
 
+- Signers now save negotiated channel types so CLN backup conversion preserves `option_scid_alias` and `option_zeroconf` for newly set up channels.
 - `DeviceStorage` and `SignerConfig::device_storage` for device-local signer metadata, scoped by node and network.
 - Reusable `FileDeviceStorage`, available through the optional `file-storage` feature and shared by the CLI and language bindings.
 

@@ -180,7 +180,8 @@ impl SignerBackupSnapshot {
                     anyhow!("missing shachain state for channel {}", channel.channel_key)
                 })?
                 .as_deref();
-            let encoded = encode_recoverchannel_scb(&channel, old_secrets).map_err(|e| {
+            let negotiated = self.state.channel_type(&channel.channel_key);
+            let encoded = encode_recoverchannel_scb(&channel, old_secrets, negotiated).map_err(|e| {
                 anyhow!(
                     "encoding recoverchannel SCB for {}: {}",
                     channel.channel_key,
@@ -581,6 +582,7 @@ struct ClnChannelKey {
 fn encode_recoverchannel_scb(
     channel: &RecoverableChannel,
     old_secrets: Option<&[CounterpartySecret]>,
+    negotiated: Option<&serde_json::Value>,
 ) -> Result<EncodedRecoverchannelScb> {
     let channel_key = decode_cln_channel_key(&channel.channel_key)?;
     let expected_peer_id = decode_hex_array::<PEER_ID_LEN>("peer_id", &channel.peer_id)?;
@@ -600,7 +602,7 @@ fn encode_recoverchannel_scb(
             .as_deref()
             .ok_or_else(|| anyhow!("missing peer address"))?,
     )?;
-    let channel_type = encode_channel_type(&channel.commitment_type)?;
+    let channel_type = backup_channel_type(&channel.commitment_type, negotiated)?;
     let (tlvs, warnings) = encode_scb_tlvs(channel, old_secrets)?;
 
     let mut scb = Vec::new();
@@ -611,7 +613,8 @@ fn encode_recoverchannel_scb(
     scb.extend(txid);
     put_u32(&mut scb, channel.funding_outpoint.vout);
     put_u64(&mut scb, channel.funding_sats);
-    put_u16(&mut scb, channel_type.len().try_into()?);
+    let channel_type_len = u16::try_from(channel_type.len()).context("channel type too long")?;
+    put_u16(&mut scb, channel_type_len);
     scb.extend(channel_type);
     put_u32(&mut scb, tlvs.len().try_into()?);
     scb.extend(tlvs);
@@ -661,6 +664,19 @@ fn derive_v1_channel_id(txid: [u8; TXID_LEN], vout: u32) -> [u8; TXID_LEN] {
     channel_id[TXID_LEN - 2] ^= (vout >> 8) as u8;
     channel_id[TXID_LEN - 1] ^= vout as u8;
     channel_id
+}
+
+fn backup_channel_type(
+    commitment_type: &str,
+    negotiated: Option<&serde_json::Value>,
+) -> Result<Vec<u8>> {
+    match negotiated {
+        Some(value) => {
+            let encoded = value.as_str().context("expected a hex channel type")?;
+            hex::decode(encoded).context("invalid channel type hex")
+        }
+        None => encode_channel_type(commitment_type),
+    }
 }
 
 fn encode_channel_type(commitment_type: &str) -> Result<Vec<u8>> {
@@ -1141,6 +1157,38 @@ mod tests {
     }
 
     #[test]
+    fn channel_type_alone_waits_for_the_next_snapshot() {
+        let ready = state(json!({"channels/a": [1, channel(json!({}))]}));
+        let mut updated = ready.clone();
+        updated.record_channel_type("a", &[0x10, 0]).unwrap();
+        let mut next = updated.clone();
+        next.merge(&state(json!({"channels/b": [1, channel(json!({}))]}))).unwrap();
+
+        for strategy in [
+            SignerBackupStrategy::NewChannelsOnly,
+            SignerBackupStrategy::Periodic { updates: 2 },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("backup.json");
+            let mut runtime = BackupRuntime::new(SignerBackupConfig {
+                path: path.clone(),
+                strategy,
+            });
+            runtime.observe(&[2; 33], &State::new(), &ready);
+            runtime.observe(&[2; 33], &ready, &updated);
+            assert_eq!(runtime.updates_since_backup, 0);
+            // Synced metadata may already be present before processing.
+            runtime.observe(&[2; 33], &updated, &updated);
+            let snapshot = SignerBackupSnapshot::read(&path).unwrap();
+            assert_eq!(snapshot.state.channel_type("channels/a"), None);
+
+            runtime.observe(&[2; 33], &updated, &next);
+            let snapshot = SignerBackupSnapshot::read(&path).unwrap();
+            assert_eq!(snapshot.state.channel_type("channels/a"), Some(&json!("1000")));
+        }
+    }
+
+    #[test]
     fn runtime_retries_new_channel_snapshot_until_success() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("backup.json");
@@ -1490,6 +1538,73 @@ mod tests {
             .to_string();
 
         assert!(err.contains("no complete recoverable channels"));
+    }
+
+    #[test]
+    fn snapshot_preserves_negotiated_features_in_cln_export() {
+        let peer = peer_id(0xaa);
+        let key = channel_key(&peer, 42);
+        let id = key.strip_prefix(CHANNEL_PREFIX).unwrap();
+        let original = state_with_peers(
+            json!({ key.clone(): [1, channel(recovery_setup(full_txid(), 0, 1000, true))] }),
+            &[(&peer, "127.0.0.1:9735")],
+        );
+
+        for bitmap in ["401000", "400000401000", "04000000401000", "04400000401000"] {
+            let mut updated = original.clone();
+            let bytes = hex::decode(bitmap).unwrap();
+            updated.record_channel_type(id, &bytes).unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let config = SignerBackupConfig::new(dir.path().join("backup.json"));
+            write_snapshot(&config, &[3; 33], updated).unwrap();
+            let snapshot = SignerBackupSnapshot::read(&config.path).unwrap();
+            let export = snapshot.to_cln_backup(CLNBackupOptions::default()).unwrap();
+            let scb = hex::decode(&export.request.scb[0]).unwrap();
+            assert_eq!(&scb[124..126], &(bytes.len() as u16).to_be_bytes());
+            assert_eq!(&scb[126..126 + bytes.len()], bytes);
+        }
+    }
+
+    #[test]
+    fn cln_export_rejects_oversized_channel_type() {
+        let peer = peer_id(0xaa);
+        let key = channel_key(&peer, 42);
+        let id = key.strip_prefix(CHANNEL_PREFIX).unwrap();
+        let mut state = state_with_peers(
+            json!({ key.clone(): [1, channel(recovery_setup(full_txid(), 0, 1000, true))] }),
+            &[(&peer, "127.0.0.1:9735")],
+        );
+        let oversized = vec![0; usize::from(u16::MAX) + 1];
+        state.record_channel_type(id, &oversized).unwrap();
+        let err = backup_snapshot(state)
+            .to_cln_backup(CLNBackupOptions::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("channel type too long"));
+    }
+
+    #[test]
+    fn backup_channel_type_uses_commitment_only_when_metadata_is_absent() {
+        let commitment = "AnchorsZeroFeeHtlc";
+        assert_eq!(backup_channel_type(commitment, None).unwrap(), [0x40, 0x10, 0]);
+        let padded = json!("0004400000401000");
+        assert_eq!(
+            backup_channel_type(commitment, Some(&padded)).unwrap(),
+            [0, 4, 0x40, 0, 0, 0x40, 0x10, 0]
+        );
+        assert_eq!(
+            backup_channel_type("Unknown", Some(&json!("501000"))).unwrap(),
+            [0x50, 0x10, 0]
+        );
+        assert!(backup_channel_type("Unknown", None).is_err());
+    }
+
+    #[test]
+    fn backup_channel_type_rejects_malformed_metadata() {
+        let commitment = "AnchorsZeroFeeHtlc";
+        for invalid in [json!(42), json!("zz")] {
+            assert!(backup_channel_type(commitment, Some(&invalid)).is_err());
+        }
     }
 
     #[test]
