@@ -1122,9 +1122,13 @@ impl Signer {
         // Capture the wire bitmap before VLS reduces it to a commitment type.
         let channel_type = match (&msg, &req.context) {
             (vls_protocol::msgs::Message::SetupChannel(setup), Some(context)) => {
-                let id = crate::persist::node_channel_id_hex(&self.id, context)
-                    .map_err(Error::Other)?;
-                Some((id, setup.channel_type.0.clone()))
+                match crate::persist::node_channel_id_hex(&self.id, context) {
+                    Ok(id) => Some((id, setup.channel_type.0.clone())),
+                    Err(e) => {
+                        warn!("Failed to capture channel type for backup: {e}");
+                        None
+                    }
+                }
             }
             _ => None,
         };
@@ -1181,7 +1185,9 @@ impl Signer {
                 ))
             })?;
             if let Some((id, features)) = channel_type {
-                state.record_channel_type(&id, &features).map_err(Error::Other)?;
+                if let Err(e) = state.record_channel_type(&id, &features) {
+                    warn!("Failed to record channel type for backup: {e}");
+                }
             }
             state
                 .resign_signatures(|key, version, value| {
