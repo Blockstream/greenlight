@@ -258,11 +258,16 @@ impl State {
 
     // VLS rewrites the channel entry on each update. Keep the negotiated
     // bitmap in its own signed entry so those updates cannot erase it.
-    pub(crate) fn record_channel_type(&mut self, id: &str, features: &[u8]) -> anyhow::Result<()> {
+    pub(crate) fn record_channel_type(&mut self, id: &str, features: &[u8]) -> Result<(), Error> {
         let key = format!("{CHANNEL_TYPE_PREFIX}/{id}");
+        self.ensure_not_tombstone(&key)?;
         let value = serde_json::Value::String(hex::encode(features));
         if let Some(existing) = self.values.get(&key) {
-            anyhow::ensure!(existing.value == value, "conflicting channel type for {id}");
+            if existing.value != value {
+                return Err(Error::AlreadyExists(format!(
+                    "conflicting channel type for {id}"
+                )));
+            }
             return Ok(());
         }
         self.values.insert(key, StateEntry::new(0, value));
