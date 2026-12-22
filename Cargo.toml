@@ -34,6 +34,8 @@ cln-plugin = "0.4"
 tonic = "0.11"
 
 vls-core = "^1.0.0-rc.1"
-vls-persist = "^1.0.0-rc.1"
+# Without the test_utils default feature, which builds Bitcoin Core's consensus library and with it an unprefixed C
+# secp256k1 that clashes with other secp256k1 copies linked into the same app
+vls-persist = { version = "^1.0.0-rc.1", default-features = false }
 vls-protocol-signer = "^1.0.0-rc.1"
 vls-protocol = "^1.0.0-rc.1"
