@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+## [0.9.0] - 2026-12-24
+
 ### Added
 
 - `DeviceStorage` and `SignerConfig::device_storage` for device-local signer metadata, scoped by node and network.
@@ -99,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Addressed a deprecation warning in gl-testing regarding `PROTOCOL_TLS` being renamed to `PROTOCOL_TLS_SERVER`
 - Fixed initial VLS state not being persisted to the tower (nodelet)
 
+[0.9.0]: https://github.com/Blockstream/greenlight/compare/gl-client-v0.8.0...gl-client-v0.9.0
 [0.8.0]: https://github.com/Blockstream/greenlight/compare/gl-client-v0.7.0...gl-client-v0.8.0
 [0.7.0]: https://github.com/Blockstream/greenlight/compare/gl-client-v0.6.0...gl-client-v0.7.0
 [0.6.0]: https://github.com/Blockstream/greenlight/compare/gl-client-0.3.2...gl-client-v0.6.0

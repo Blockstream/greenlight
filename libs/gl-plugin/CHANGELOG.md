@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+## [0.5.0] - 2026-12-24
+
 ### Added
 
 - Signer presence on the `Stage`: a `watch` of `Presence::Answering` or `Presence::Silent` that can go back to `Silent`. A signer is answering after its first reply following an attach, and silent once its stream exits or a request stays unanswered for 10 s. `Stage::check_answering` gates dials: a reply within 10 s answers at once, otherwise it sends a `GetHeartbeat` probe and waits up to 5 s. `Stage::await_answering` waits for a signer within a deadline.
@@ -57,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Added message type 28 (`hsmd_check_pubkey`) to the list of sticky signer request.
 - Updated gl-client dependency to support CLN v25.12 signer.
 
+[0.5.0]: https://github.com/Blockstream/greenlight/releases/tag/gl-plugin-v0.5.0
 [0.4.0]: https://github.com/Blockstream/greenlight/releases/tag/gl-plugin-v0.4.0
 [0.3.1]: https://github.com/Blockstream/greenlight/releases/tag/gl-plugin-v0.3.1
 
