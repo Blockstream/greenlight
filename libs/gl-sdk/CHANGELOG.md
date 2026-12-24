@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-24
+
 ### Added
 
 - `SignerConfig`, `StateSignatureMode`, and `Config.with_signer_config()` to configure state verification and persistent migration storage for all signers started by `NodeBuilder`.
@@ -98,6 +100,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Updated gl-client dependency to support CLN v25.12 signer.
 
+[0.6.0]: https://github.com/Blockstream/greenlight/compare/gl-sdk-v0.5.1...gl-sdk-v0.6.0
 [0.5.1]: https://github.com/Blockstream/greenlight/compare/gl-sdk-v0.5.0...gl-sdk-v0.5.1
 [0.5.0]: https://github.com/Blockstream/greenlight/compare/gl-sdk-v0.4.0...gl-sdk-v0.5.0
 [0.4.0]: https://github.com/Blockstream/greenlight/compare/gl-sdk-v0.1.1...gl-sdk-v0.4.0

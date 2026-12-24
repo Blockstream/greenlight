@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+## [0.2.1] - 2026-12-24
+
 ### Changed
 
 - `signer run` defaults to `hard` state signature mode. Explicit `soft` mode allows one successful migration per device and node, then uses Hard on subsequent requests and restarts.
@@ -40,5 +42,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Updated gl-client dependency to support CLN v25.12 signer.
 
+[0.2.1]: https://github.com/Blockstream/greenlight/releases/tag/gl-cli-v0.2.1
 [0.2.0]: https://github.com/Blockstream/greenlight/releases/tag/gl-cli-v0.2.0
 [0.1.2]: https://github.com/Blockstream/greenlight/commit/72c877a98fea83f671824c41251417d131ef9086

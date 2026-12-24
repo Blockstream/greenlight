@@ -1440,7 +1440,7 @@ checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 
 [[package]]
 name = "gl-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bip39",
  "clap",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "gl-client"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "gl-client-py"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "gl-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "gl-sdk"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bip39",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "gl-sdk-cli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bip39",
  "clap",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "gl-sdk-node"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "gl-sdk",

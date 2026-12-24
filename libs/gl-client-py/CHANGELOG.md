@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+## [0.5.0] - 2026-12-24
+
 ### Added
 
 - Optional `state_signature_mode` and `device_storage_path` keyword arguments for `Signer`, allowing explicit one-time Soft migration with persistent storage. Existing constructors continue to use Hard by default.
@@ -23,5 +25,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Signer version updated from `v25.12` to `v26.06` (VLS 0.14.0 / CLN v26.06.1)
 - Remove the use of `decodepay`, deprecated in v24.11.
 
+[0.5.0]: https://github.com/Blockstream/greenlight/releases/tag/gl-client-py-v0.5.0
 [0.4.1]: https://github.com/Blockstream/greenlight/releases/tag/gl-client-py-v0.4.1
 [0.4.0]: https://github.com/Blockstream/greenlight/commit/97db7225e15ec13e6a917552f3f489b41ca4424c
