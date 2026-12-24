@@ -516,7 +516,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_glsdk_checksum_method_node_prepare_onchain_send() != 37850:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_glsdk_checksum_method_node_receive() != 39761:
+    if lib.uniffi_glsdk_checksum_method_node_receive() != 16076:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_glsdk_checksum_method_node_send() != 4348:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -907,6 +907,7 @@ _UniffiLib.uniffi_glsdk_fn_method_node_prepare_onchain_send.argtypes = (
 _UniffiLib.uniffi_glsdk_fn_method_node_prepare_onchain_send.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_glsdk_fn_method_node_receive.argtypes = (
     ctypes.c_void_p,
+    _UniffiRustBuffer,
     _UniffiRustBuffer,
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -7792,7 +7793,7 @@ class NodeProtocol(typing.Protocol):
         """
 
         raise NotImplementedError
-    def receive(self, label: "str",description: "str",amount_msat: "typing.Optional[int]"):
+    def receive(self, label: "str",description: "str",amount_msat: "typing.Optional[int]",expiry: "typing.Union[object, typing.Optional[int]]" = _DEFAULT):
         """
         Receive an off-chain payment.
 
@@ -8290,7 +8291,7 @@ class Node():
 
 
 
-    def receive(self, label: "str",description: "str",amount_msat: "typing.Optional[int]") -> "ReceiveResponse":
+    def receive(self, label: "str",description: "str",amount_msat: "typing.Optional[int]",expiry: "typing.Union[object, typing.Optional[int]]" = _DEFAULT) -> "ReceiveResponse":
         """
         Receive an off-chain payment.
 
@@ -8310,11 +8311,16 @@ class Node():
         
         _UniffiConverterOptionalUInt64.check_lower(amount_msat)
         
+        if expiry is _DEFAULT:
+            expiry = None
+        _UniffiConverterOptionalUInt64.check_lower(expiry)
+        
         return _UniffiConverterTypeReceiveResponse.lift(
             _uniffi_rust_call_with_error(_UniffiConverterTypeError,_UniffiLib.uniffi_glsdk_fn_method_node_receive,self._uniffi_clone_pointer(),
         _UniffiConverterString.lower(label),
         _UniffiConverterString.lower(description),
-        _UniffiConverterOptionalUInt64.lower(amount_msat))
+        _UniffiConverterOptionalUInt64.lower(amount_msat),
+        _UniffiConverterOptionalUInt64.lower(expiry))
         )
 
 
