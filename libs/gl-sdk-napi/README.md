@@ -85,7 +85,10 @@ gl-sdk-napi/
 
 **Streaming**: streamNodeEvents() runs as a background task — call startEventStream(node) without await so it listens for events concurrently while your app continues calling other node methods. When you call node.stop(), next() returns null and the loop exits cleanly.
 
+For **signer storage**, use `<data-dir>/device-state`, where `<data-dir>` is your application's persistent data directory. Pass the same path to `Signer` across restarts. This example assumes the same working directory on each run.
+
 ```typescript
+import { join } from 'node:path';
 import { Scheduler, Signer, Node, Credentials, OnchainReceiveResponse, NodeEvent, NodeEventStream } from '@greenlightcln/glsdk';
 
 type Network = 'bitcoin' | 'regtest';
@@ -96,9 +99,9 @@ class GreenlightApp {
   private signer: Signer;
   private node: Node | null = null;
 
-  constructor(phrase: string, network: Network) {
+  constructor(phrase: string, network: Network, deviceStoragePath: string) {
     this.scheduler = new Scheduler(network);
-    this.signer = new Signer(phrase);
+    this.signer = new Signer(phrase, deviceStoragePath);
     console.log(`✓ Signer created. Node ID: ${this.signer.nodeId().toString('hex')}`);
   }
 
@@ -197,7 +200,8 @@ async function quickStart(): Promise<void> {
   const network: Network = 'regtest';
 
   console.log('=== Greenlight SDK Demo ===');
-  const app = new GreenlightApp(phrase, network);
+  const dataDir = './greenlight-data';
+  const app = new GreenlightApp(phrase, network, join(dataDir, 'device-state'));
 
   try {
     await app.registerOrRecover();

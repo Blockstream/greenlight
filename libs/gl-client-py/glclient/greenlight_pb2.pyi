@@ -85,8 +85,13 @@ class HsmRequest(_message.Message):
     RAW_FIELD_NUMBER: _builtins.int
     SIGNER_STATE_FIELD_NUMBER: _builtins.int
     REQUESTS_FIELD_NUMBER: _builtins.int
+    FEE_TIME_SEC_FIELD_NUMBER: _builtins.int
     request_id: _builtins.int
     raw: _builtins.bytes
+    fee_time_sec: _builtins.int
+    """Unix seconds sampled on first delivery and shared across signers.
+    Signers validate this against their own clocks. Zero means absent.
+    """
     @_builtins.property
     def context(self) -> Global___HsmRequestContext: ...
     @_builtins.property
@@ -109,10 +114,11 @@ class HsmRequest(_message.Message):
         raw: _builtins.bytes = ...,
         signer_state: _abc.Iterable[Global___SignerStateEntry] | None = ...,
         requests: _abc.Iterable[Global___PendingRequest] | None = ...,
+        fee_time_sec: _builtins.int = ...,
     ) -> None: ...
     _HasFieldArgType: _TypeAlias = _typing.Literal["context", b"context"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["context", b"context", "raw", b"raw", "request_id", b"request_id", "requests", b"requests", "signer_state", b"signer_state"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["context", b"context", "fee_time_sec", b"fee_time_sec", "raw", b"raw", "request_id", b"request_id", "requests", b"requests", "signer_state", b"signer_state"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___HsmRequest: _TypeAlias = HsmRequest  # noqa: Y015
