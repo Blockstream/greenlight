@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - An unanswered ECDH request now marks the node as stuck, since it freezes all of `connectd`.
 - The signer request stream ends as soon as the signer drops it, instead of on the next request.
 
+### Fixed
+
+- The plugin now rejects duplicate pending HSM request IDs so the original caller keeps its response channel.
+
 ## [0.4.0] - 2026-11-18
 
 ### Added
