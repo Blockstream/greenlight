@@ -1118,11 +1118,16 @@ impl Node {
                     invoice: invoice_response.bolt11,
                 },
             }),
-            Err(e) => Ok(crate::lnurl::LnUrlWithdrawResult::ErrorStatus {
-                data: crate::lnurl::LnUrlErrorData {
-                    reason: e.to_string(),
-                },
-            }),
+            Err(e) => {
+                let msg = e.to_string();
+                let reason = msg
+                    .strip_prefix(gl_client::lnurl::pay::LNURL_SERVICE_ERROR_PREFIX)
+                    .unwrap_or(&msg)
+                    .to_string();
+                Ok(crate::lnurl::LnUrlWithdrawResult::ErrorStatus {
+                    data: crate::lnurl::LnUrlErrorData { reason },
+                })
+            }
         }
     }
 }
