@@ -97,6 +97,7 @@ async fn process_requests(
             }
             _ => {
                 let req = tonic::Request::new(HsmRequest {
+                    fee_time_sec: 0,
                     context: context.clone(),
                     raw: msg.body.clone(),
                     request_id: request_counter.fetch_add(1, atomic::Ordering::Relaxed) as u32,

@@ -114,6 +114,8 @@ fee exceeds the current cap. The signer logs a warning. Lowering a cap therefore
 does not prevent force-closing a stored commitment.
 
 Wallet withdrawals and sweeps retain their existing 150,000 sat/kW (600 sat/vB)
-fee-rate ceiling.
+fee-rate ceiling. The signer normally counts a transaction's fee only once
+against the allowance, even if you retry. A replacement transaction with a
+different transaction ID counts separately.
 
 For payment authorization, see [Security](security.md#signer-fee-budgets).

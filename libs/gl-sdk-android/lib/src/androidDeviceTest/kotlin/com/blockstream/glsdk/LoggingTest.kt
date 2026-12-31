@@ -11,12 +11,16 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
 import org.junit.BeforeClass
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.ConcurrentLinkedQueue
 
 @RunWith(AndroidJUnit4::class)
 class LoggingTest {
+
+    @get:Rule
+    val storage = signerTestStorage()
 
     companion object {
         private val captured = ConcurrentLinkedQueue<LogEntry>()
@@ -50,10 +54,10 @@ class LoggingTest {
         captured.clear()
         setLogLevel(LogLevel.TRACE)
 
-        val config = Config()
+        val config = storage.signerConfig()
         val mnemonic = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong"
         try {
-            NodeBuilder(config).registerOrRecover(mnemonic, null)
+            NodeBuilder(config).registerOrRecover(mnemonic, null).use { it.disconnect() }
         } catch (_: Exception) {
             // May fail on network / credentials — we only care that logs flowed.
         }

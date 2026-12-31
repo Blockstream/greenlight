@@ -11,6 +11,7 @@ fn mk_signer() -> Signer {
         vec![0; 32],
         Network::Bitcoin,
         credentials::Nobody::default(),
+        Arc::new(super::device_state::MemoryDeviceStorage::default()),
     )
     .unwrap()
 }
@@ -70,6 +71,10 @@ fn signed_context(
         timestamp,
         rune: general_purpose::URL_SAFE.decode(rune(signer, key)).unwrap(),
     }
+}
+
+pub(super) fn signed_pay(signer: &Signer, payment: &model::cln::PayRequest) -> PendingRequest {
+    signed_context(signer, &keypair(&pkcs8()), "/cln.Node/Pay", frame(payment))
 }
 
 fn configure(signer: &Signer, key: &EcdsaKeyPair, address: &str) -> PendingRequest {
