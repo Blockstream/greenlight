@@ -9,6 +9,8 @@ build_gl_client_py:
     - sed -i "s/^version = \".*\"/version = \"$NEW_VER\"/" libs/gl-client-py/Cargo.toml
     - . $HOME/.cargo/env # sh doesn't have the correct PATH
     - command -v uv >/dev/null 2>&1 || { curl -LsSf https://astral.sh/uv/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"; } # some runners ship without uv
+    - command -v rustup >/dev/null 2>&1 || { curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; } # cargo is preinstalled outside rustup
+    - rustup toolchain install stable --profile minimal >/dev/null && rustup default stable # preinstalled cargo is too old for edition2024
   script:
     - uv run maturin build -m libs/gl-client-py/Cargo.toml --release || sleep 3600
     - uv run maturin sdist -m libs/gl-client-py/Cargo.toml
