@@ -8,6 +8,7 @@ build_gl_client_py:
     - sed -i "s/^version = \".*\"/version = \"$NEW_VER\"/" libs/gl-client-py/pyproject.toml
     - sed -i "s/^version = \".*\"/version = \"$NEW_VER\"/" libs/gl-client-py/Cargo.toml
     - . $HOME/.cargo/env # sh doesn't have the correct PATH
+    - command -v uv >/dev/null 2>&1 || { curl -LsSf https://astral.sh/uv/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"; } # some runners ship without uv
   script:
     - uv run maturin build -m libs/gl-client-py/Cargo.toml --release || sleep 3600
     - uv run maturin sdist -m libs/gl-client-py/Cargo.toml
