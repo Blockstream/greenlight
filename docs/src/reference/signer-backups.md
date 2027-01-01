@@ -109,6 +109,10 @@ glcli signer convert-backup \
 
 - CLN conversion assumes current v1 channels where the channel id is derived
   from the funding outpoint.
+- Signer backups store only the commitment type for each channel's features.
+  `convert-backup` reconstructs the base channel type and omits
+  `option_scid_alias` (bit 46) and `option_zeroconf` (bit 50), even if the
+  peers negotiated them.
 - The CLN shachain TLV is included only when VLS counterparty revocation
   secrets are present in the backup.
 - Missing `peers/{peer_id}` signer-state entries make affected channels

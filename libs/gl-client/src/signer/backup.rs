@@ -1,6 +1,7 @@
 pub use crate::persist::PeerEntry;
 use crate::persist::State;
 use anyhow::{anyhow, Context, Result};
+use lightning_signer::channel::CommitmentType;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryInto;
@@ -664,19 +665,35 @@ fn derive_v1_channel_id(txid: [u8; TXID_LEN], vout: u32) -> [u8; TXID_LEN] {
 
 fn encode_channel_type(commitment_type: &str) -> Result<Vec<u8>> {
     let commitment_type = match commitment_type {
-        "Legacy" => lightning_signer::channel::CommitmentType::Legacy,
-        "StaticRemoteKey" => lightning_signer::channel::CommitmentType::StaticRemoteKey,
-        "Anchors" => lightning_signer::channel::CommitmentType::Anchors,
-        "AnchorsZeroFeeHtlc" => lightning_signer::channel::CommitmentType::AnchorsZeroFeeHtlc,
+        "Legacy" => CommitmentType::Legacy,
+        "StaticRemoteKey" => CommitmentType::StaticRemoteKey,
+        "Anchors" => CommitmentType::Anchors,
+        "AnchorsZeroFeeHtlc" => CommitmentType::AnchorsZeroFeeHtlc,
         unknown => return Err(anyhow!("unsupported commitment type {}", unknown)),
     };
-    if commitment_type == lightning_signer::channel::CommitmentType::Legacy {
-        return Ok(Vec::new());
-    }
+    Ok(commitment_type_to_channel_type(commitment_type))
+}
 
-    Ok(vls_protocol_signer::util::commitment_type_to_channel_type(
-        commitment_type,
-    ))
+fn commitment_type_to_channel_type(commitment_type: CommitmentType) -> Vec<u8> {
+    use vls_protocol::features::{
+        OPT_ANCHORS_ZERO_FEE_HTLC_TX, OPT_ANCHOR_OUTPUTS, OPT_STATIC_REMOTEKEY,
+    };
+
+    let features: &[usize] = match commitment_type {
+        CommitmentType::Legacy => return Vec::new(),
+        CommitmentType::StaticRemoteKey => &[OPT_STATIC_REMOTEKEY],
+        CommitmentType::Anchors => &[OPT_STATIC_REMOTEKEY, OPT_ANCHOR_OUTPUTS],
+        CommitmentType::AnchorsZeroFeeHtlc => &[OPT_STATIC_REMOTEKEY, OPT_ANCHORS_ZERO_FEE_HTLC_TX],
+    };
+
+    // CLN encodes the base features as a big-endian bitmap without leading zeros.
+    features
+        .iter()
+        .fold(0u32, |bitmap, &bit| bitmap | (1 << bit))
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|&byte| byte == 0)
+        .collect()
 }
 
 fn encode_scb_tlvs(
@@ -1504,8 +1521,8 @@ mod tests {
         assert_eq!(&scb[112..116], &0x0102u32.to_be_bytes());
         assert_eq!(&scb[116..124], &1_000_000u64.to_be_bytes());
 
-        let channel_type_len = u16::from_be_bytes(scb[124..126].try_into().unwrap()) as usize;
-        assert!(channel_type_len > 0);
+        // Three feature bytes with only static_remotekey and zero-fee anchors.
+        assert_eq!(&scb[124..129], &[0, 3, 0x40, 0x10, 0]);
         let tlvs = scb_tlvs(&scb);
         assert_eq!(tlvs[0], 3);
         assert_eq!(tlvs[1], 132);
@@ -1746,9 +1763,14 @@ mod tests {
     }
 
     #[test]
-    fn encode_channel_type_preserves_legacy_as_empty_features() {
+    fn encode_channel_type_matches_cln_base_types() {
         assert_eq!(encode_channel_type("Legacy").unwrap(), Vec::<u8>::new());
-        assert!(!encode_channel_type("StaticRemoteKey").unwrap().is_empty());
+        assert_eq!(encode_channel_type("StaticRemoteKey").unwrap(), [0x10, 0]);
+        assert_eq!(encode_channel_type("Anchors").unwrap(), [0x10, 0x10, 0]);
+        assert_eq!(
+            encode_channel_type("AnchorsZeroFeeHtlc").unwrap(),
+            [0x40, 0x10, 0]
+        );
     }
 
     #[test]
