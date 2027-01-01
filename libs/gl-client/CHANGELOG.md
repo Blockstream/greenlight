@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Validate the `Configure` close address against the signer's network before adding it to the allowlist.
 - Rejected signer requests no longer retain incoming state or changes made during processing. Authorization and VLS handling use a scratch state that is committed only after success.
+- `LNURL::withdraw` now sends the invoice to the service, and returns an error when the service refuses the withdrawal. `send_invoice_for_withdraw_request` no longer treats a `{"status":"ERROR"}` reply as success.
 
 ## [0.8.0] - 2026-11-18
 

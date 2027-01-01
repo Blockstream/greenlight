@@ -202,7 +202,24 @@ impl LnUrlHttpClient for LnUrlHttpClearnetClient {
     }
 
     async fn send_invoice_for_withdraw_request(&self, url: &str) -> Result<OkResponse> {
-        self.get::<OkResponse>(url).await
+        // Per LUD-03, services may return `{"status":"ERROR","reason":"..."}`
+        // with HTTP 200 instead of an OK response.
+        let raw = self.get::<serde_json::Value>(url).await?;
+        if raw.get("status").and_then(|v| v.as_str()) == Some("ERROR") {
+            let reason = raw
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            return Err(anyhow!(
+                "{}{}",
+                super::pay::LNURL_SERVICE_ERROR_PREFIX,
+                reason
+            ));
+        }
+        serde_json::from_value(raw).map_err(|e| {
+            debug!("{}", e);
+            anyhow!("Unable to parse http response body as json")
+        })
     }
 
     async fn get_json(&self, url: &str) -> Result<serde_json::Value> {
@@ -282,5 +299,61 @@ mod tests {
         let json = r#"{"callback":"https://example.com/cb","maxSendable":100000,"minSendable":1000,"tag":"payRequest","metadata":"[]"}"#;
         let resp: PayRequestResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.comment_allowed, None);
+    }
+
+    /// Serve `body` once over HTTP and submit a withdraw invoice to it.
+    async fn send_withdraw_invoice(body: &'static str) -> Result<OkResponse> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cb", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 1024]).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        LnUrlHttpClearnetClient::new()
+            .send_invoice_for_withdraw_request(&url)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_send_invoice_for_withdraw_request_ok() {
+        let response = send_withdraw_invoice(r#"{"status":"OK"}"#).await.unwrap();
+        assert_eq!(response.status, "OK");
+    }
+
+    #[tokio::test]
+    async fn test_send_invoice_for_withdraw_request_returns_service_error() {
+        for (body, expected) in [
+            (
+                r#"{"status":"ERROR","reason":"k1 already used"}"#,
+                "LNURL service error: k1 already used",
+            ),
+            (
+                r#"{"status":"ERROR"}"#,
+                "LNURL service error: unknown error",
+            ),
+        ] {
+            let err = send_withdraw_invoice(body).await.unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_send_invoice_for_withdraw_request_rejects_malformed_response() {
+        for body in ["not json", r#"{"reason":"no status"}"#] {
+            let err = send_withdraw_invoice(body).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Unable to parse http response body as json"
+            );
+        }
     }
 }

@@ -112,10 +112,10 @@ pub async fn fetch_invoice<T: LnUrlHttpClient>(
     Ok((invoice.to_string(), callback_response.success_action))
 }
 
-/// Prefix used on `fetch_invoice` errors that originate from the LNURL
-/// service returning a `{"status":"ERROR"}` body. Callers can match on
-/// this prefix to distinguish service-side rejections from transport
-/// or parsing failures.
+/// Prefix used on `fetch_invoice` and `send_invoice_for_withdraw_request`
+/// errors that originate from the LNURL service returning a
+/// `{"status":"ERROR"}` body. Callers can match on this prefix to
+/// distinguish service-side rejections from transport or parsing failures.
 pub const LNURL_SERVICE_ERROR_PREFIX: &str = "LNURL service error: ";
 
 /// Build a callback URL with amount and optional comment query parameters.
