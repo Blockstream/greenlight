@@ -1376,7 +1376,7 @@ public protocol NodeProtocol: AnyObject, Sendable {
      * opening, and when/if executed the payment will cause a channel
      * to be created, and the incoming payment to be forwarded.
      */
-    func receive(label: String, description: String, amountMsat: UInt64?) throws  -> ReceiveResponse
+    func receive(label: String, description: String, amountMsat: UInt64?, expiry: UInt64?) throws  -> ReceiveResponse
     
     func send(invoice: String, amountMsat: UInt64?) throws  -> SendResponse
     
@@ -1797,12 +1797,13 @@ open func prepareOnchainSend(destination: String, amountOrAll: String, satPerVby
      * opening, and when/if executed the payment will cause a channel
      * to be created, and the incoming payment to be forwarded.
      */
-open func receive(label: String, description: String, amountMsat: UInt64?)throws  -> ReceiveResponse  {
+open func receive(label: String, description: String, amountMsat: UInt64?, expiry: UInt64? = nil)throws  -> ReceiveResponse  {
     return try  FfiConverterTypeReceiveResponse_lift(try rustCallWithError(FfiConverterTypeError_lift) {
     uniffi_glsdk_fn_method_node_receive(self.uniffiClonePointer(),
         FfiConverterString.lower(label),
         FfiConverterString.lower(description),
-        FfiConverterOptionUInt64.lower(amountMsat),$0
+        FfiConverterOptionUInt64.lower(amountMsat),
+        FfiConverterOptionUInt64.lower(expiry),$0
     )
 })
 }
@@ -9899,7 +9900,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_glsdk_checksum_method_node_prepare_onchain_send() != 37850) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_glsdk_checksum_method_node_receive() != 39761) {
+    if (uniffi_glsdk_checksum_method_node_receive() != 16076) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_glsdk_checksum_method_node_send() != 4348) {
