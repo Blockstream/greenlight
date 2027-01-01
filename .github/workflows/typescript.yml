@@ -249,6 +249,12 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.shouldPublish == true)
+    # npm trusted publishing: exchange the OIDC token for short-lived publish
+    # rights, no NPM_TOKEN secret to expire. Configured under the package's
+    # Trusted Publishers on npmjs.com (repo + workflow file must match).
+    permissions:
+      id-token: write
+      contents: read
     
     defaults:
       run:
@@ -260,7 +266,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           registry-url: 'https://registry.npmjs.org'
       
       - name: Install dependencies
@@ -286,7 +292,4 @@ jobs:
       
       - name: Publish to NPM
         run: |
-          echo "Token length: ${#NODE_AUTH_TOKEN}"
           npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
