@@ -253,21 +253,56 @@ pub async fn trampolinepay(
             status: None,
         })
         .await?;
-    if send_pays
+    if let Some(group_id) = send_pays
         .payments
         .iter()
-        .any(|p| p.status != cln_rpc::model::responses::ListsendpaysPaymentsStatus::FAILED)
+        .filter(|p| p.status != cln_rpc::model::responses::ListsendpaysPaymentsStatus::FAILED)
+        .map(|p| p.groupid)
+        .max()
     {
-        let resp = rpc
-            .call_typed(&cln_rpc::model::requests::WaitsendpayRequest {
-                payment_hash: payment_hash.clone(),
-                groupid: None,
-                partid: None,
-                timeout: None,
+        let parts: Vec<Option<u64>> = send_pays
+            .payments
+            .iter()
+            .filter(|p| {
+                p.groupid == group_id
+                    && p.status != cln_rpc::model::responses::ListsendpaysPaymentsStatus::FAILED
             })
-            .await?;
+            .map(|p| p.partid)
+            .collect();
 
-        let preimage = match resp.payment_preimage {
+        let mut total_amount_msat: u64 = 0;
+        let mut total_amount_sent_msat: u64 = 0;
+        let mut destination = None;
+        let mut preimage = None;
+        let mut status = cln_rpc::model::responses::PayStatus::COMPLETE;
+
+        for partid in &parts {
+            let resp = rpc
+                .call_typed(&cln_rpc::model::requests::WaitsendpayRequest {
+                    payment_hash: payment_hash.clone(),
+                    groupid: Some(group_id),
+                    partid: *partid,
+                    timeout: None,
+                })
+                .await?;
+            total_amount_msat =
+                total_amount_msat.saturating_add(resp.amount_msat.map(|a| a.msat()).unwrap_or(0));
+            total_amount_sent_msat =
+                total_amount_sent_msat.saturating_add(resp.amount_sent_msat.msat());
+            if destination.is_none() {
+                destination = resp.destination;
+            }
+            if preimage.is_none() {
+                preimage = resp.payment_preimage;
+            }
+            status = match resp.status {
+                cln_rpc::model::responses::WaitsendpayStatus::COMPLETE => {
+                    cln_rpc::model::responses::PayStatus::COMPLETE
+                }
+            };
+        }
+
+        let preimage = match preimage {
             Some(preimage) => preimage,
             None => {
                 return Err(error!(
@@ -277,22 +312,14 @@ pub async fn trampolinepay(
             }
         };
         return Ok(cln_rpc::model::responses::PayResponse {
-            amount_msat: resp.amount_msat.unwrap_or(Amount::from_msat(0)),
-            amount_sent_msat: resp.amount_sent_msat,
+            amount_msat: Amount::from_msat(total_amount_msat),
+            amount_sent_msat: Amount::from_msat(total_amount_sent_msat),
             created_at: 0.,
-            destination: resp.destination,
-            parts: match resp.partid {
-                Some(0) => 1,
-                Some(partid) => partid as u32,
-                None => 1,
-            },
-            payment_hash: resp.payment_hash,
+            destination,
+            parts: parts.len() as u32,
+            payment_hash,
             payment_preimage: preimage,
-            status: match resp.status {
-                cln_rpc::model::responses::WaitsendpayStatus::COMPLETE => {
-                    cln_rpc::model::responses::PayStatus::COMPLETE
-                }
-            },
+            status,
             warning_partial_completion: None,
         });
     }
