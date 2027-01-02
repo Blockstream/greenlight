@@ -268,6 +268,16 @@ jobs:
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      
+      - name: Drop setup-node dummy auth token
+        # setup-node@v4 exports a dummy NODE_AUTH_TOKEN when registry-url is set
+        # without a token and writes it into the userconfig; npm then treats auth
+        # as configured and never starts the OIDC exchange that trusted
+        # publishing relies on (actions/setup-node#1551). Removing the line lets
+        # npm detect the OIDC environment and exchange an id token instead.
+        # Fixed upstream on setup-node v7 only; keep this until we bump majors.
+        run: sed -i '/_authToken/d' "$NPM_CONFIG_USERCONFIG"
       
       - name: Install dependencies
         run: npm ci
